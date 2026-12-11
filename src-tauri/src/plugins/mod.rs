@@ -23,7 +23,7 @@ use opentrader_core::plugins::API_VERSION;
 use opentrader_core::sync::LockExt;
 use package::CatalogEntry;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -194,7 +194,7 @@ pub struct Plugins {
     /// The port the API listens on now.
     listening_on: Mutex<Option<u16>>,
     processes: Mutex<HashMap<String, oneshot::Sender<()>>>,
-    running: Mutex<std::collections::HashSet<String>>,
+    running: Mutex<HashSet<String>>,
     /// The process id of each running plugin program, to stop it with the processes it started.
     pids: Mutex<HashMap<String, u32>>,
     logs: Mutex<HashMap<String, VecDeque<String>>>,
@@ -348,9 +348,6 @@ pub fn init(app: &AppHandle) {
             match events.recv().await {
                 Ok(HubEvent::Connected { plugin, hello }) => {
                     log(&handle, &plugin, format!("Connected (version {}, API {})", hello.version, hello.api));
-                    // The settings go first: a plugin may only know its symbols once it has them (#371: the
-                    // OpenAlgo plugin dropped a watchlist subscription that came before its exchanges). The
-                    // subscriptions follow from this same task, so they reach the plugin in this order.
                     configure(&handle, &plugin);
                     clock_to(&handle, &plugin);
                     data::connected(&handle, &plugin);
@@ -392,7 +389,6 @@ pub fn init(app: &AppHandle) {
                     }
                 }
                 Ok(HubEvent::Notification { method, params, .. }) if method == "data.serverTime" => {
-                    // A plugin's server time (Plugin API 12): the clock takes it when the gateway gave none.
                     if let Some(ms) = params.get("time").and_then(|v| v.as_f64()) {
                         opentrader_core::clock::observe(ms, opentrader_core::clock::Source::Plugin);
                     }
@@ -411,6 +407,7 @@ pub fn init(app: &AppHandle) {
     data::init(app);
     broker::init(app);
     apply(app);
+    opentrader_core::plugins::mt5_direct::spawn(app.state::<Plugins>().hub.clone());
 }
 
 /// Send the plugin its settings and what it is used for (`plugin.configure`).
@@ -430,8 +427,7 @@ fn configure(app: &AppHandle, id: &str) {
     let _ = state.hub.notify(id, "plugin.configure", serde_json::json!({ "settings": all, "provides": provides }));
 }
 
-/// The app's server clock for a plugin (`plugin.clock`, Plugin API 12): a plugin that stamps its quotes with the
-/// computer's clock adds `offset` to stay with the server.
+/// The app's server clock for a plugin (`plugin.clock`, Plugin API 12).
 fn clock_to(app: &AppHandle, id: &str) {
     let state = app.state::<Plugins>();
     if state.hub.connected(id).is_none_or(|h| h.api < 12) {
@@ -460,21 +456,33 @@ fn apply(app: &AppHandle) {
         .iter()
         .filter(|m| m.supported_here() && config.plugins.get(&m.id).is_some_and(|c| c.enabled && !c.token.is_empty()))
         .collect();
-    // The exchanges of the enabled data plugins: their symbols go to them (`data::route`).
+
     let off = |id: &str| config.plugins.get(id).map(|p| p.off.clone()).unwrap_or_default();
     let feeds: Vec<&&Manifest> = enabled.iter().filter(|m| in_use(m, &off(&m.id)).contains(&Capability::Datafeed)).collect();
-    data::set_exchanges(
-        app,
-        feeds.iter().flat_map(|m| m.data_exchanges().into_iter().map(|e| (e, m.id.clone()))).collect(),
-        feeds.iter().filter(|m| m.whole_symbols()).map(|m| m.id.clone()).collect(),
-        manifests.iter().filter(|m| m.provides.contains(&Capability::Datafeed)).flat_map(|m| m.data_exchanges()).collect(),
-    );
-    state.hub.set_allowed(
-        enabled
-            .iter()
-            .map(|m| Allowed { id: m.id.clone(), token: config.plugins[&m.id].token.clone(), provides: in_use(m, &off(&m.id)) })
-            .collect(),
-    );
+
+    let mut exchanges: HashMap<String, String> =
+        feeds.iter().flat_map(|m| m.data_exchanges().into_iter().map(|e| (e, m.id.clone()))).collect();
+    let whole: HashSet<String> = feeds.iter().filter(|m| m.whole_symbols()).map(|m| m.id.clone()).collect();
+    let idle: HashSet<String> =
+        manifests.iter().filter(|m| m.provides.contains(&Capability::Datafeed)).flat_map(|m| m.data_exchanges()).collect();
+    let mut allowed: Vec<Allowed> = enabled
+        .iter()
+        .map(|m| Allowed { id: m.id.clone(), token: config.plugins[&m.id].token.clone(), provides: in_use(m, &off(&m.id)) })
+        .collect();
+
+    // Register built-in MT5 direct bridge on "MT5:" unless overridden by an external plugin
+    if !exchanges.contains_key("MT5") {
+        exchanges.insert("MT5".into(), "mt5-direct".into());
+        allowed.push(Allowed {
+            id: "mt5-direct".into(),
+            token: String::new(),
+            provides: vec![Capability::Datafeed],
+        });
+    }
+
+    data::set_exchanges(app, exchanges, whole, idle);
+    state.hub.set_allowed(allowed);
+
     if enabled.is_empty() {
         state.hub.stop();
         *state.listening_on.locked() = None;
@@ -568,10 +576,8 @@ fn start_process(app: &AppHandle, m: &Manifest, entry: &str, args: &[String], po
                 .kill_on_drop(true);
             #[cfg(windows)]
             {
-                // No console window.
                 cmd.creation_flags(0x0800_0000);
             }
-            // Its own process group, so that stopping it stops what it started too.
             #[cfg(unix)]
             cmd.process_group(0);
             let started = std::time::Instant::now();
@@ -618,7 +624,6 @@ fn start_process(app: &AppHandle, m: &Manifest, entry: &str, args: &[String], po
                 }
                 Err(e) => log(&app, &id, format!("Could not start {}: {e}", exe.display())),
             }
-            // A program that ran a while starts again soon; one that keeps failing, less and less often.
             if started.elapsed() > Duration::from_secs(60) {
                 wait = Duration::from_secs(2);
             }
@@ -631,7 +636,7 @@ fn start_process(app: &AppHandle, m: &Manifest, entry: &str, args: &[String], po
     });
 }
 
-/// Stop the plugin programs (the app is quitting): now, since the tasks that would stop them end with the app.
+/// Stop the plugin programs (the app is quitting).
 pub fn shutdown(app: &AppHandle) {
     if let Some(state) = app.try_state::<Plugins>() {
         let ids: Vec<String> = state.processes.locked().keys().cloned().collect();
@@ -644,8 +649,6 @@ pub fn shutdown(app: &AppHandle) {
     }
 }
 
-/// End a plugin program and the processes it started: a launcher (a one-file Python build runs as two processes)
-/// would otherwise leave its child running, holding the plugin's files.
 fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
@@ -667,16 +670,13 @@ fn kill_tree(pid: u32) {
     }
 }
 
-/// Install a package (zip bytes): unpacked into the plugin's folder, kept enabled when it was, with a token.
 fn install(app: &AppHandle, bytes: &[u8], verified: bool) -> Result<Manifest, String> {
     let m = package::read_manifest(bytes)?;
     if !m.supported_here() {
         return Err(format!("{} does not run on this computer", m.name));
     }
     let dir = plugins_dir(app)?.join(&m.id);
-    // A running program holds its files: stop it while they are replaced.
     stop_process(app, &m.id);
-    // The program takes a moment to exit and let go of its files: an update tried at once found them in use.
     let mut unpacked = package::unpack(bytes, &dir);
     for _ in 0..20 {
         if unpacked.is_ok() {
@@ -687,7 +687,6 @@ fn install(app: &AppHandle, bytes: &[u8], verified: bool) -> Result<Manifest, St
     }
     unpacked?;
     let state = app.state::<Plugins>();
-    // An update refreshes the files its installation copied elsewhere (same names, same folders).
     let copied = state.config.locked().plugins.get(&m.id).map(|p| p.copied.clone()).unwrap_or_default();
     for target in copied {
         let target = PathBuf::from(target);
@@ -745,8 +744,6 @@ pub fn plugins_status(app: AppHandle) -> PluginsStatus {
     status(&app)
 }
 
-/// The API's port (1024–65535); listens there now when a plugin is enabled. External plugins read the new port from
-/// their connection file when they connect again.
 #[tauri::command]
 #[specta::specta]
 pub fn plugins_set_port(app: AppHandle, port: u16) -> Result<PluginsStatus, String> {
@@ -760,7 +757,6 @@ pub fn plugins_set_port(app: AppHandle, port: u16) -> Result<PluginsStatus, Stri
         c.clone()
     };
     write_config(&app, &config)?;
-    // Programs started with the old address start again with the new one.
     let ids: Vec<String> = state.processes.locked().keys().cloned().collect();
     for id in &ids {
         stop_process(&app, id);
@@ -769,7 +765,6 @@ pub fn plugins_set_port(app: AppHandle, port: u16) -> Result<PluginsStatus, Stri
     Ok(status(&app))
 }
 
-/// The catalog's plugins.
 #[tauri::command]
 #[specta::specta]
 pub async fn plugin_catalog() -> Result<Vec<CatalogEntry>, String> {
@@ -777,7 +772,6 @@ pub async fn plugin_catalog() -> Result<Vec<CatalogEntry>, String> {
     package::parse_catalog(&bytes)
 }
 
-/// Install (or update) a plugin of the catalog: its package must match the catalog's checksum and signature.
 #[tauri::command]
 #[specta::specta]
 pub async fn plugin_install_catalog(app: AppHandle, id: String) -> Result<PluginsStatus, String> {
@@ -804,7 +798,6 @@ pub async fn plugin_install_catalog(app: AppHandle, id: String) -> Result<Plugin
     Ok(status(&app))
 }
 
-/// Choose a package file; nothing is installed yet.
 #[tauri::command]
 #[specta::specta]
 pub async fn plugin_pick_file(app: AppHandle) -> Result<Option<PackagePreview>, String> {
@@ -828,7 +821,6 @@ pub async fn plugin_pick_file(app: AppHandle) -> Result<Option<PackagePreview>, 
     }))
 }
 
-/// Install the package file chosen with `plugin_pick_file` (the user accepted it).
 #[tauri::command]
 #[specta::specta]
 pub async fn plugin_install_file(app: AppHandle, path: String) -> Result<PluginsStatus, String> {
@@ -853,8 +845,6 @@ pub fn plugin_set_enabled(app: AppHandle, id: String, enabled: bool) -> Result<P
     Ok(status(&app))
 }
 
-/// The plugin's settings (its manifest's fields); a connected plugin gets them at once. A password setting goes to
-/// the credential store; left empty, the saved one is kept.
 #[tauri::command]
 #[specta::specta]
 pub fn plugin_set_settings(app: AppHandle, id: String, settings: BTreeMap<String, String>) -> Result<PluginsStatus, String> {
@@ -872,12 +862,10 @@ pub fn plugin_set_settings(app: AppHandle, id: String, settings: BTreeMap<String
     }
     update_plugin(&app, &id, |p| p.settings = plain)?;
     configure(&app, &id);
-    // Its symbols may be others now, or known at last (#423: a key entered after start): asked again.
     data::forget_symbols(&app, &id);
     Ok(status(&app))
 }
 
-/// Turn chart data or trading of a plugin that provides both on or off. One stays on: disable the plugin instead.
 #[tauri::command]
 #[specta::specta]
 pub fn plugin_set_capability(app: AppHandle, id: String, capability: Capability, on: bool) -> Result<PluginsStatus, String> {
@@ -894,7 +882,6 @@ pub fn plugin_set_capability(app: AppHandle, id: String, capability: Capability,
     update_plugin(&app, &id, |p| p.off = off)?;
     log(&app, &id, format!("{capability:?} {}", if on { "on" } else { "off" }));
     apply(&app);
-    // As on connection: the settings first, then what the app subscribes to (only to what is on).
     configure(&app, &id);
     if on {
         data::connected(&app, &id);
@@ -903,7 +890,6 @@ pub fn plugin_set_capability(app: AppHandle, id: String, capability: Capability,
     Ok(status(&app))
 }
 
-/// Forget a saved password setting.
 #[tauri::command]
 #[specta::specta]
 pub fn plugin_forget_secret(app: AppHandle, id: String, key: String) -> Result<PluginsStatus, String> {
@@ -913,14 +899,12 @@ pub fn plugin_forget_secret(app: AppHandle, id: String, key: String) -> Result<P
     Ok(status(&app))
 }
 
-/// The user's answer to a plugin's prompt; None: they cancelled.
 #[tauri::command]
 #[specta::specta]
 pub fn plugin_prompt_answer(app: AppHandle, plugin: String, id: String, value: Option<String>) {
     let _ = app.state::<Plugins>().hub.notify(&plugin, "plugin.promptAnswer", serde_json::json!({ "id": id, "value": value }));
 }
 
-/// A new token: the plugin is disconnected and must connect with the new one (its connection file is rewritten).
 #[tauri::command]
 #[specta::specta]
 pub fn plugin_new_token(app: AppHandle, id: String) -> Result<PluginsStatus, String> {
@@ -931,7 +915,6 @@ pub fn plugin_new_token(app: AppHandle, id: String) -> Result<PluginsStatus, Str
     Ok(status(&app))
 }
 
-/// Remove the plugin: its program stops, its folder, connection file and copied files are deleted.
 #[tauri::command]
 #[specta::specta]
 pub async fn plugin_remove(app: AppHandle, id: String) -> Result<PluginsStatus, String> {
@@ -955,7 +938,6 @@ pub async fn plugin_remove(app: AppHandle, id: String) -> Result<PluginsStatus, 
         let _ = std::fs::remove_dir_all(data);
     }
     let dir = plugins_dir(&app)?.join(&id);
-    // The program may take a moment to let go of its files.
     let mut last = Ok(());
     for _ in 0..20 {
         last = std::fs::remove_dir_all(&dir);
@@ -974,7 +956,6 @@ pub async fn plugin_remove(app: AppHandle, id: String) -> Result<PluginsStatus, 
     Ok(status(&app))
 }
 
-/// The folders installation step `step` suggests (its template's matches).
 #[tauri::command]
 #[specta::specta]
 pub fn plugin_folder_candidates(app: AppHandle, id: String, step: u32) -> Result<Vec<String>, String> {
@@ -996,7 +977,6 @@ pub async fn plugin_pick_folder(app: AppHandle, title: String) -> Result<Option<
     }
 }
 
-/// Run installation step `step`: copy its file into each folder (which must end as the step expects).
 #[tauri::command]
 #[specta::specta]
 pub fn plugin_copy_files(app: AppHandle, id: String, step: u32, folders: Vec<String>) -> Result<PluginsStatus, String> {

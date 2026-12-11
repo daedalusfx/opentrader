@@ -66,6 +66,7 @@ pub async fn search_tickers(
         }
         Err(_) if !plugins.is_empty() => Ok(plugins),
         Err(e) => Err(e.into()),
+        Err(_) if !plugins.is_empty() || opentrader_core::data::gateway::token().is_none() => Ok(plugins),
     }
 }
 

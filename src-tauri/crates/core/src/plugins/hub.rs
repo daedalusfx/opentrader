@@ -85,6 +85,41 @@ struct Session {
     _close: oneshot::Sender<()>,
 }
 
+/// Handle for an in-process built-in plugin (such as `mt5-direct`) attached directly to Hub.
+pub struct InternalSession {
+    plugin: String,
+    conn: u64,
+    out: mpsc::UnboundedSender<String>,
+    pending: Arc<Mutex<HashMap<u64, Reply>>>,
+    hub: Hub,
+}
+
+impl InternalSession {
+    /// Feed a JSON-RPC response or notification from the built-in plugin directly into Hub.
+    pub fn feed(&self, line: &str) {
+        self.hub.on_message(&self.plugin, line, &self.out, &self.pending);
+    }
+}
+
+impl Drop for InternalSession {
+    fn drop(&mut self) {
+        let gone = {
+            let mut sessions = self.hub.inner.sessions.locked();
+            match sessions.get(&self.plugin) {
+                Some(s) if s.conn == self.conn => {
+                    sessions.remove(&self.plugin);
+                    true
+                }
+                _ => false,
+            }
+        };
+        self.pending.locked().clear();
+        if gone {
+            let _ = self.hub.inner.events.send(HubEvent::Disconnected { plugin: self.plugin.clone() });
+        }
+    }
+}
+
 struct Inner {
     allowed: Mutex<HashMap<String, Allowed>>,
     sessions: Mutex<HashMap<String, Session>>,
@@ -117,6 +152,47 @@ impl Hub {
                 seq: AtomicU64::new(1),
             }),
         }
+    }
+
+    /// Attach an in-process plugin directly without opening a TCP listener.
+    pub fn attach_internal(
+        &self,
+        plugin: &str,
+        version: &str,
+        api: u32,
+    ) -> (InternalSession, mpsc::UnboundedReceiver<String>, oneshot::Receiver<()>) {
+        let conn = self.inner.seq.fetch_add(1, Ordering::Relaxed);
+        let (out, out_rx) = mpsc::unbounded_channel::<String>();
+        let pending: Arc<Mutex<HashMap<u64, Reply>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (close, closed) = oneshot::channel::<()>();
+        let hello = Hello {
+            plugin: plugin.to_string(),
+            version: version.to_string(),
+            api,
+        };
+        let session = Session {
+            conn,
+            out: out.clone(),
+            pending: pending.clone(),
+            hello: hello.clone(),
+            _close: close,
+        };
+        self.inner.sessions.locked().insert(plugin.to_string(), session);
+        let _ = self.inner.events.send(HubEvent::Connected {
+            plugin: plugin.to_string(),
+            hello,
+        });
+        (
+            InternalSession {
+                plugin: plugin.to_string(),
+                conn,
+                out,
+                pending,
+                hub: self.clone(),
+            },
+            out_rx,
+            closed,
+        )
     }
 
     /// Listen on 127.0.0.1:`port` (0: any free port) and return the port. Bound before returning, so a taken port is
