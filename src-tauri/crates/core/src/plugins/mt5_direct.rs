@@ -1,7 +1,15 @@
-
+/*
+ * Built-in direct MetaTrader 5 bridge ("mt5-direct") with SQLite (WAL + WITHOUT ROWID) cache:
+ *  - Connects to GriffinFeedEA's mt5_feed_bridge.dll (ws://127.0.0.1:8765)
+ *  - Binary history frames ("GRHB") -> zero JSON parsing for historical candles
+ *  - SQLite disk cache (<cache_root>/mt5_direct/bars.db) via spawn_blocking
+ *  - Serialized history_gate + head/tail gap filling + D1 shift-safe cursor
+ *  - Batched 5s live-bar persistence + WebSocket Ping keepalive
+ */
 use super::hub::{Hub, InternalSession};
 use super::API_VERSION;
 use futures_util::{SinkExt, StreamExt};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -9,13 +17,16 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 const PLUGIN_ID: &str = "mt5-direct";
-const PLUGIN_VERSION: &str = "1.0.0";
+const PLUGIN_VERSION: &str = "1.3.0";
 const DEFAULT_WS_URL: &str = "ws://127.0.0.1:8765";
-const ROW_BYTES: usize = 6 * 8; // [t, o, h, l, c, v] as f64
+const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const ROW_BYTES: usize = 6 * 8;
+const DISK_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Deserialize)]
 struct MqlRate {
@@ -45,129 +56,210 @@ struct QuoteState {
     price: Option<f64>,
 }
 
-enum PendingKind {
-    Passthrough,
-    SymbolInfo,
-    Bars {
-        ticker: String,
-        resolution: String,
-        from: i64,
-        to: i64,
-        count_back: usize,
-    },
-}
-
-struct PendingRpc {
-    ot_id: u64,
-    created: Instant,
-    kind: PendingKind,
+enum WsReply {
+    Json(Value),
+    Bars(Vec<[f64; 6]>),
 }
 
 #[derive(Default)]
-struct Cache {
-    bars: HashMap<(String, String), Vec<[f64; 6]>>,
+struct MemMeta {
     head_synced: HashMap<(String, String), Instant>,
     symbol_info: HashMap<String, Value>,
+    pending_live_bars: Vec<(String, String, [f64; 6])>,
 }
 
 struct DirectState {
     hub: Hub,
-    cache: Mutex<Cache>,
+    db: Arc<Mutex<Connection>>,
+    meta: Mutex<MemMeta>,
     quotes: Mutex<HashMap<String, QuoteState>>,
     subscribed: Mutex<HashSet<String>>,
-    pending: Mutex<HashMap<String, PendingRpc>>,
+    pending: Mutex<HashMap<String, oneshot::Sender<Result<WsReply, String>>>>,
     ws_out_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    history_gate: AsyncMutex<()>,
     seq: AtomicU64,
 }
 
 impl DirectState {
     fn send_ws(&self, payload: Value) -> bool {
-        let guard = self.ws_out_tx.lock().unwrap();
+        let guard = match self.ws_out_tx.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if let Some(tx) = guard.as_ref() {
             tx.send(payload.to_string()).is_ok()
         } else {
             false
         }
     }
-}
 
-fn cache_dir() -> PathBuf {
-    crate::data::cache_root().join("mt5_direct")
-}
-
-fn cache_path(symbol: &str, resolution: &str) -> PathBuf {
-    let clean: String = symbol
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
-        .collect();
-    cache_dir().join(format!("{clean}@{resolution}.bin"))
-}
-
-async fn load_disk_bars(symbol: &str, resolution: &str) -> Vec<[f64; 6]> {
-    let path = cache_path(symbol, resolution);
-    let Ok(bytes) = tokio::fs::read(&path).await else {
-        return Vec::new();
-    };
-    if bytes.len() % ROW_BYTES != 0 {
-        return Vec::new();
-    }
-    bytes
-        .chunks_exact(ROW_BYTES)
-        .map(|chunk| {
-            let f = |i: usize| f64::from_le_bytes(chunk[i * 8..(i + 1) * 8].try_into().unwrap());
-            [f(0), f(1), f(2), f(3), f(4), f(5)]
-        })
-        .collect()
-}
-
-async fn save_disk_bars(symbol: &str, resolution: &str, bars: Vec<[f64; 6]>) {
-    let path = cache_path(symbol, resolution);
-    if let Some(parent) = path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    let mut bytes = Vec::with_capacity(bars.len() * ROW_BYTES);
-    for b in &bars {
-        for v in b {
-            bytes.extend_from_slice(&v.to_le_bytes());
+    async fn ws_rpc(&self, mut payload: Value) -> Result<WsReply, String> {
+        let ws_id = self.seq.fetch_add(1, Ordering::Relaxed).to_string();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("id".to_string(), Value::String(ws_id.clone()));
         }
-    }
-    let _ = tokio::fs::write(&path, bytes).await;
-}
-
-fn merge_bars(existing: &mut Vec<[f64; 6]>, incoming: Vec<[f64; 6]>) {
-    if incoming.is_empty() {
-        return;
-    }
-    existing.extend(incoming);
-    existing.sort_by(|a, b| a[0].total_cmp(&b[0]));
-    // Keep the newest record for duplicate timestamps (e.g., forming bar updates)
-    let mut deduped: Vec<[f64; 6]> = Vec::with_capacity(existing.len());
-    for bar in existing.drain(..) {
-        if let Some(last) = deduped.last_mut() {
-            if last[0] == bar[0] {
-                *last = bar;
-                continue;
+        let (tx, rx) = oneshot::channel();
+        {
+            self.pending.lock().unwrap().insert(ws_id.clone(), tx);
+        }
+        if !self.send_ws(payload) {
+            self.pending.lock().unwrap().remove(&ws_id);
+            return Err("MT5 bridge is not connected".into());
+        }
+        match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("MT5 bridge disconnected".into()),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&ws_id);
+                Err("MT5 bridge timeout".into())
             }
         }
-        deduped.push(bar);
     }
-    // Cap per-series disk cache to 50,000 bars
-    if deduped.len() > 50_000 {
-        let drop_n = deduped.len() - 50_000;
-        deduped.drain(..drop_n);
-    }
-    *existing = deduped;
 }
 
-fn slice_bars(bars: &[[f64; 6]], from: i64, to: i64, count_back: usize) -> Vec<[f64; 6]> {
-    let start = bars.partition_point(|b| (b[0] as i64) < from);
-    let end = bars.partition_point(|b| (b[0] as i64) <= to);
-    if start >= end {
-        return Vec::new();
+fn db_path() -> PathBuf {
+    crate::data::cache_root().join("mt5_direct").join("bars.db")
+}
+
+fn init_db() -> Result<Connection, rusqlite::Error> {
+    let path = db_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
-    let slice = &bars[start..end];
-    let take_from = slice.len().saturating_sub(count_back);
-    slice[take_from..].to_vec()
+    let conn = Connection::open(&path)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;
+         CREATE TABLE IF NOT EXISTS bars (
+             symbol     TEXT NOT NULL,
+             resolution TEXT NOT NULL,
+             t          INTEGER NOT NULL,
+             o          REAL NOT NULL,
+             h          REAL NOT NULL,
+             l          REAL NOT NULL,
+             c          REAL NOT NULL,
+             v          REAL NOT NULL,
+             PRIMARY KEY (symbol, resolution, t)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS meta (
+             symbol     TEXT NOT NULL,
+             resolution TEXT NOT NULL,
+             floor_t    INTEGER,
+             PRIMARY KEY (symbol, resolution)
+         ) WITHOUT ROWID;",
+    )?;
+    eprintln!("[mt5-direct] SQLite cache ready at {}", path.display());
+    Ok(conn)
+}
+
+fn db_query_sync(
+    db: &Mutex<Connection>,
+    symbol: &str,
+    resolution: &str,
+    from: i64,
+    to: i64,
+    count_back: usize,
+) -> (Vec<[f64; 6]>, Option<i64>) {
+    let conn = db.lock().unwrap();
+    let floor_t: Option<i64> = conn
+        .query_row(
+            "SELECT floor_t FROM meta WHERE symbol = ?1 AND resolution = ?2",
+            params![symbol, resolution],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT t, o, h, l, c, v FROM bars
+         WHERE symbol = ?1 AND resolution = ?2 AND t >= ?3 AND t <= ?4
+         ORDER BY t DESC LIMIT ?5",
+    ) {
+        if let Ok(rows) = stmt.query_map(
+            params![symbol, resolution, from, to, count_back as i64],
+            |row| {
+                Ok([
+                    row.get::<_, i64>(0)? as f64,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, f64>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, f64>(4)?,
+                    row.get::<_, f64>(5)?,
+                ])
+            },
+        ) {
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        }
+    }
+    out.reverse();
+    (out, floor_t)
+}
+
+fn db_upsert_series_sync(
+    db: &Mutex<Connection>,
+    symbol: &str,
+    resolution: &str,
+    bars: &[[f64; 6]],
+    floor_t: Option<i64>,
+) {
+    if bars.is_empty() && floor_t.is_none() {
+        return;
+    }
+    let mut conn = db.lock().unwrap();
+    let Ok(tx) = conn.transaction() else { return };
+    if !bars.is_empty() {
+        if let Ok(mut stmt) = tx.prepare_cached(
+            "INSERT OR REPLACE INTO bars (symbol, resolution, t, o, h, l, c, v)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        ) {
+            for b in bars {
+                let _ = stmt.execute(params![symbol, resolution, b[0] as i64, b[1], b[2], b[3], b[4], b[5]]);
+            }
+        }
+    }
+    if let Some(ft) = floor_t {
+        let _ = tx.execute(
+            "INSERT INTO meta (symbol, resolution, floor_t) VALUES (?1, ?2, ?3)
+             ON CONFLICT(symbol, resolution) DO UPDATE SET floor_t = excluded.floor_t",
+            params![symbol, resolution, ft],
+        );
+    }
+    let _ = tx.commit();
+}
+
+fn db_upsert_batch_sync(db: &Mutex<Connection>, batch: &[(String, String, [f64; 6])]) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut conn = db.lock().unwrap();
+    let Ok(tx) = conn.transaction() else { return };
+    if let Ok(mut stmt) = tx.prepare_cached(
+        "INSERT OR REPLACE INTO bars (symbol, resolution, t, o, h, l, c, v)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    ) {
+        for (sym, res, b) in batch {
+            let _ = stmt.execute(params![sym, res, b[0] as i64, b[1], b[2], b[3], b[4], b[5]]);
+        }
+    }
+    let _ = tx.commit();
+}
+
+async fn flush_pending_live_bars(state: &Arc<DirectState>) {
+    let batch = {
+        let mut m = state.meta.lock().unwrap();
+        if m.pending_live_bars.is_empty() {
+            return;
+        }
+        std::mem::take(&mut m.pending_live_bars)
+    };
+    let db = state.db.clone();
+    let _ = tokio::task::spawn_blocking(move || db_upsert_batch_sync(&db, &batch)).await;
 }
 
 fn res_to_mt5(res: &str) -> Option<(&'static str, i64)> {
@@ -205,13 +297,23 @@ pub fn spawn(hub: Hub) {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "auto".to_string());
 
+    let db = match init_db() {
+        Ok(c) => Arc::new(Mutex::new(c)),
+        Err(e) => {
+            eprintln!("[mt5-direct] SQLite init failed ({e}); falling back to in-memory SQLite");
+            Arc::new(Mutex::new(Connection::open_in_memory().expect("in-memory sqlite")))
+        }
+    };
+
     let state = Arc::new(DirectState {
         hub,
-        cache: Mutex::new(Cache::default()),
+        db,
+        meta: Mutex::new(MemMeta::default()),
         quotes: Mutex::new(HashMap::new()),
         subscribed: Mutex::new(HashSet::new()),
         pending: Mutex::new(HashMap::new()),
         ws_out_tx: Mutex::new(None),
+        history_gate: AsyncMutex::new(()),
         seq: AtomicU64::new(1),
     });
 
@@ -244,68 +346,73 @@ async fn run_session(
 ) {
     let (mut ws_write, mut ws_read) = ws.split();
     let (ws_out_tx, mut ws_out_rx) = mpsc::unbounded_channel::<String>();
-    *state.ws_out_tx.lock().unwrap() = Some(ws_out_tx.clone());
+    {
+        *state.ws_out_tx.lock().unwrap() = Some(ws_out_tx.clone());
+    }
 
     let _ = ws_out_tx.send(json!({ "action": "set_clock", "clock": clock }).to_string());
 
-    // Attach to OpenTrader's Hub in memory
+    let existing_syms: Vec<String> = state.subscribed.lock().unwrap().iter().cloned().collect();
+    for sym in existing_syms {
+        let _ = ws_out_tx.send(json!({ "action": "subscribe", "symbol": sym, "timeframe": "M1" }).to_string());
+        let _ = ws_out_tx.send(json!({ "action": "subscribe", "symbol": sym, "timeframe": "D1" }).to_string());
+    }
+
     let (session, mut ot_rx, mut ot_closed) =
         state.hub.attach_internal(PLUGIN_ID, PLUGIN_VERSION, API_VERSION);
-
     let session = Arc::new(session);
-    let mut rpc_gc = tokio::time::interval(Duration::from_secs(5));
+
+    let mut flush_tick = tokio::time::interval(DISK_FLUSH_INTERVAL);
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut ping_tick = tokio::time::interval(WS_PING_INTERVAL);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             _ = &mut ot_closed => break,
 
-            _ = rpc_gc.tick() => {
-                let now = Instant::now();
-                let mut timed_out = Vec::new();
-                {
-                    let mut p = state.pending.lock().unwrap();
-                    p.retain(|_, req| {
-                        if now.duration_since(req.created) > Duration::from_secs(15) {
-                            timed_out.push(req.ot_id);
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
-                for ot_id in timed_out {
-                    let err = json!({
-                        "jsonrpc": "2.0",
-                        "id": ot_id,
-                        "error": { "code": -32000, "message": "MT5 bridge timeout" }
-                    }).to_string();
-                    session.feed(&err);
+            _ = flush_tick.tick() => {
+                flush_pending_live_bars(&state).await;
+            }
+
+            _ = ping_tick.tick() => {
+                if ws_write.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
                 }
             }
 
-            // Outgoing messages to MT5 WS bridge
             Some(line) = ws_out_rx.recv() => {
                 if ws_write.send(Message::Text(line)).await.is_err() {
                     break;
                 }
             }
 
-            // Requests / notifications from OpenTrader Hub
             Some(ot_line) = ot_rx.recv() => {
-                let st = state.clone();
-                let sess = session.clone();
-                crate::rt::spawn(async move {
-                    handle_ot_message(st, sess, &ot_line).await;
-                });
+                let Ok(msg) = serde_json::from_str::<Value>(&ot_line) else { continue };
+                let Some(method) = msg.get("method").and_then(Value::as_str) else { continue };
+                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                let ot_id = msg.get("id").and_then(Value::as_u64);
+
+                if ot_id.is_none() {
+                    handle_notification(&state, method, params);
+                } else if let Some(id) = ot_id {
+                    let st = state.clone();
+                    let sess = session.clone();
+                    let m = method.to_string();
+                    crate::rt::spawn(async move {
+                        handle_request(st, sess, id, &m, params).await;
+                    });
+                }
             }
 
-            // Incoming messages from MT5 WS bridge
             msg = ws_read.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        let st = state.clone();
-                        let sess = session.clone();
-                        handle_ws_message(st, sess, text.as_str()).await;
+                        handle_ws_text(&state, &session, text.as_str());
+                    }
+                    Some(Ok(Message::Binary(bin))) => {
+                        handle_ws_binary(&state, &bin);
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     Some(Ok(_)) => {}
@@ -314,90 +421,127 @@ async fn run_session(
         }
     }
 
-    *state.ws_out_tx.lock().unwrap() = None;
-    let mut p = state.pending.lock().unwrap();
-    for (_, req) in p.drain() {
-        let err = json!({
-            "jsonrpc": "2.0",
-            "id": req.ot_id,
-            "error": { "code": -32000, "message": "MT5 bridge disconnected" }
-        })
-        .to_string();
-        session.feed(&err);
+    flush_pending_live_bars(&state).await;
+    {
+        *state.ws_out_tx.lock().unwrap() = None;
     }
+    state.pending.lock().unwrap().clear();
     drop(session);
 }
 
-async fn handle_ot_message(state: Arc<DirectState>, session: Arc<InternalSession>, line: &str) {
-    let Ok(msg) = serde_json::from_str::<Value>(line) else { return };
-    let Some(method) = msg.get("method").and_then(Value::as_str) else { return };
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-    let ot_id = msg.get("id").and_then(Value::as_u64);
-
-    match (method, ot_id) {
-        ("data.subscribe", None) => {
-            let mut next = HashSet::new();
-            if let Some(arr) = params.get("tickers").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        next.insert(s.to_string());
-                    }
+fn handle_notification(state: &DirectState, method: &str, params: Value) {
+    if method == "data.subscribe" {
+        let mut next = HashSet::new();
+        if let Some(arr) = params.get("tickers").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    next.insert(s.to_string());
                 }
             }
-            let (to_unsub, to_sub) = {
-                let mut cur = state.subscribed.lock().unwrap();
-                let u: Vec<String> = cur.difference(&next).cloned().collect();
-                let s: Vec<String> = next.difference(&cur).cloned().collect();
-                *cur = next;
-                (u, s)
-            };
-            for sym in to_unsub {
-                state.send_ws(json!({ "action": "unsubscribe", "symbol": sym, "timeframe": "M1" }));
-                state.send_ws(json!({ "action": "unsubscribe", "symbol": sym, "timeframe": "D1" }));
-            }
-            for sym in to_sub {
-                state.send_ws(json!({ "action": "subscribe", "symbol": sym, "timeframe": "M1" }));
-                state.send_ws(json!({ "action": "subscribe", "symbol": sym, "timeframe": "D1" }));
-            }
         }
-        ("data.search", Some(id)) => {
+        let (to_unsub, to_sub) = {
+            let mut cur = state.subscribed.lock().unwrap();
+            let u: Vec<String> = cur.difference(&next).cloned().collect();
+            let s: Vec<String> = next.difference(&cur).cloned().collect();
+            *cur = next;
+            (u, s)
+        };
+        for sym in to_unsub {
+            state.send_ws(json!({ "action": "unsubscribe", "symbol": sym, "timeframe": "M1" }));
+            state.send_ws(json!({ "action": "unsubscribe", "symbol": sym, "timeframe": "D1" }));
+        }
+        for sym in to_sub {
+            state.send_ws(json!({ "action": "subscribe", "symbol": sym, "timeframe": "M1" }));
+            state.send_ws(json!({ "action": "subscribe", "symbol": sym, "timeframe": "D1" }));
+        }
+    }
+}
+
+async fn check_sqlite_cache(
+    state: &Arc<DirectState>,
+    ticker: &str,
+    resolution: &str,
+    from: i64,
+    to: i64,
+    count_back: usize,
+    step: i64,
+) -> (Vec<[f64; 6]>, bool, bool, Option<i64>, Option<i64>) {
+    let db = state.db.clone();
+    let sym = ticker.to_string();
+    let res = resolution.to_string();
+    let (slice, floor_t) = tokio::task::spawn_blocking(move || db_query_sync(&db, &sym, &res, from, to, count_back))
+        .await
+        .unwrap_or_default();
+
+    let target_to = to.min(crate::clock::now() as i64);
+    let hit_floor = floor_t.is_some_and(|floor| from <= floor || slice.first().is_some_and(|b| (b[0] as i64) <= floor));
+
+    let need_tail = !hit_floor
+        && slice.len() < count_back
+        && slice.first().map_or(true, |b| (b[0] as i64) > from + step * 2);
+
+    let head_recent = state
+        .meta
+        .lock()
+        .unwrap()
+        .head_synced
+        .get(&(ticker.to_string(), resolution.to_string()))
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+
+    let need_head = !head_recent
+        && slice.last().map_or(true, |b| (b[0] as i64) < target_to - step * 2);
+
+    let first_t = slice.first().map(|b| b[0] as i64);
+    let latest_t = slice.last().map(|b| b[0] as i64);
+    (slice, need_tail, need_head, first_t, latest_t)
+}
+
+async fn handle_request(
+    state: Arc<DirectState>,
+    session: Arc<InternalSession>,
+    id: u64,
+    method: &str,
+    params: Value,
+) {
+    match method {
+        "data.search" => {
             let query = params.get("query").and_then(Value::as_str).unwrap_or("");
-            let ws_id = state.seq.fetch_add(1, Ordering::Relaxed).to_string();
-            state.pending.lock().unwrap().insert(
-                ws_id.clone(),
-                PendingRpc { ot_id: id, created: Instant::now(), kind: PendingKind::Passthrough },
-            );
-            if !state.send_ws(json!({ "action": "search", "id": ws_id, "query": query })) {
-                state.pending.lock().unwrap().remove(&ws_id);
-                session.feed(&json!({ "jsonrpc": "2.0", "id": id, "result": { "symbols": [] } }).to_string());
+            match state.ws_rpc(json!({ "action": "search", "query": query })).await {
+                Ok(WsReply::Json(resp)) => {
+                    let syms = resp.get("symbols").cloned().unwrap_or_else(|| json!([]));
+                    session.feed(&json!({ "jsonrpc": "2.0", "id": id, "result": { "symbols": syms } }).to_string());
+                }
+                _ => {
+                    session.feed(&json!({ "jsonrpc": "2.0", "id": id, "result": { "symbols": [] } }).to_string());
+                }
             }
         }
-        ("data.symbolInfo", Some(id)) => {
+        "data.symbolInfo" => {
             let Some(ticker) = params.get("ticker").and_then(Value::as_str) else {
                 session.feed(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": "Missing ticker" } }).to_string());
                 return;
             };
-            if let Some(cached) = state.cache.lock().unwrap().symbol_info.get(ticker).cloned() {
+            if let Some(cached) = state.meta.lock().unwrap().symbol_info.get(ticker).cloned() {
                 session.feed(&json!({ "jsonrpc": "2.0", "id": id, "result": cached }).to_string());
                 return;
             }
-            let ws_id = state.seq.fetch_add(1, Ordering::Relaxed).to_string();
-            state.pending.lock().unwrap().insert(
-                ws_id.clone(),
-                PendingRpc { ot_id: id, created: Instant::now(), kind: PendingKind::SymbolInfo },
-            );
-            if !state.send_ws(json!({ "action": "symbol_info", "id": ws_id, "symbol": ticker })) {
-                state.pending.lock().unwrap().remove(&ws_id);
-                session.feed(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "MT5 offline" } }).to_string());
+            match state.ws_rpc(json!({ "action": "symbol_info", "symbol": ticker })).await {
+                Ok(WsReply::Json(resp)) => {
+                    if let Some(info) = resp.get("info").cloned() {
+                        state.meta.lock().unwrap().symbol_info.insert(ticker.to_string(), info.clone());
+                        session.feed(&json!({ "jsonrpc": "2.0", "id": id, "result": info }).to_string());
+                    } else {
+                        session.feed(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32004, "message": format!("Unknown symbol {ticker}") } }).to_string());
+                    }
+                }
+                Err(e) => {
+                    let code = if e.starts_with("Unknown symbol") { -32004 } else { -32000 };
+                    session.feed(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": e } }).to_string());
+                }
+                _ => {}
             }
         }
-        ("data.bars", Some(id)) => {
-
-
-
-            
-
-
+        "data.bars" => {
             let Some(ticker) = params.get("ticker").and_then(Value::as_str).map(str::to_string) else {
                 session.feed(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": "Missing ticker" } }).to_string());
                 return;
@@ -412,168 +556,174 @@ async fn handle_ot_message(state: Arc<DirectState>, session: Arc<InternalSession
             };
             let from = params.get("from").and_then(Value::as_f64).unwrap_or(0.0) as i64;
             let to = params.get("to").and_then(Value::as_f64).unwrap_or_else(crate::clock::now) as i64;
-            let count_back = params.get("countBack").and_then(Value::as_u64).unwrap_or(1000).clamp(1, 5000) as usize;
+            let count_back = params
+                .get("countBack")
+                .and_then(Value::as_u64)
+                .unwrap_or(1000)
+                .clamp(1, 5000) as usize;
 
-            // Load from in-memory cache, or disk cache if first access
-            let key = (ticker.clone(), resolution.clone());
-            let has_mem = state.cache.lock().unwrap().bars.contains_key(&key);
-            if !has_mem {
-                let disk = load_disk_bars(&ticker, &resolution).await;
-                let mut c = state.cache.lock().unwrap();
-                let entry = c.bars.entry(key.clone()).or_default();
-                if entry.is_empty() && !disk.is_empty() {
-                    *entry = disk;
-                }
-            }
+            flush_pending_live_bars(&state).await;
 
-            let (slice, need_tail, need_head, latest_t) = {
-                let c = state.cache.lock().unwrap();
-                let all = c.bars.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-                let slice = slice_bars(all, from, to, count_back);
-                let target_to = to.min(crate::clock::now() as i64);
-                let need_tail = slice.len() < count_back
-                    && slice.first().map_or(true, |b| (b[0] as i64) > from + step * 2);
-                let head_recent = c.head_synced.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(30));
-                let need_head = !head_recent
-                    && slice.last().map_or(true, |b| (b[0] as i64) < target_to - step * 2);
-                // (slice, need_tail, need_head, slice.last().map(|b| b[0] as i64))
-
-
-
-                let latest_t = slice.last().map(|b| b[0] as i64);
-                (slice, need_tail, need_head, latest_t)
-
-
-
-            };
-
+            let (slice, need_tail, need_head, _, _) =
+                check_sqlite_cache(&state, &ticker, &resolution, from, to, count_back, step).await;
             if !need_tail && !need_head {
                 session.feed(&json!({ "jsonrpc": "2.0", "id": id, "result": { "bars": slice } }).to_string());
                 return;
             }
 
-            let fetch_count = if need_tail {
-                count_back
-            } else {
-                let target_to = to.min(crate::clock::now() as i64);
-                let latest = latest_t.unwrap_or(from);
-                let delta = ((target_to - latest).max(0) / step) + 10;
-                (delta as usize).clamp(10, 5000)
-            };
-
-            let ws_id = state.seq.fetch_add(1, Ordering::Relaxed).to_string();
-            state.pending.lock().unwrap().insert(
-                ws_id.clone(),
-                PendingRpc {
-                    ot_id: id,
-                    created: Instant::now(),
-                    kind: PendingKind::Bars {
-                        ticker: ticker.clone(),
-                        resolution: resolution.clone(),
-                        from,
-                        to,
-                        count_back,
-                    },
-                },
-            );
-            if !state.send_ws(json!({
-                "action": "history",
-                "id": ws_id,
-                "symbol": ticker,
-                "timeframe": mt5_tf,
-                "to": to,
-                "count": fetch_count
-            })) {
-                state.pending.lock().unwrap().remove(&ws_id);
+            let _gate = state.history_gate.lock().await;
+            let (slice, need_tail, need_head, first_t, latest_t) =
+                check_sqlite_cache(&state, &ticker, &resolution, from, to, count_back, step).await;
+            if !need_tail && !need_head {
                 session.feed(&json!({ "jsonrpc": "2.0", "id": id, "result": { "bars": slice } }).to_string());
+                return;
             }
-        }
-        (_, Some(id)) => {
-            session.feed(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("Method not found: {method}") } }).to_string());
-        }
-        _ => {}
-    }
-}
 
-async fn handle_ws_message(state: Arc<DirectState>, session: Arc<InternalSession>, text: &str) {
-    let Ok(val) = serde_json::from_str::<Value>(text) else { return };
-    let kind = val.get("kind").and_then(Value::as_str).unwrap_or("");
+            let mut last_err: Option<String> = None;
 
-    if kind == "live" {
-        handle_live(&state, &session, &val).await;
-        return;
-    }
-
-    let Some(ws_id) = val.get("id").and_then(Value::as_str) else { return };
-    let Some(req) = state.pending.lock().unwrap().remove(ws_id) else { return };
-
-    if let Some(err) = val.get("error").and_then(Value::as_str) {
-        let code = if err.starts_with("Unknown symbol") { -32004 } else { -32000 };
-        session.feed(&json!({ "jsonrpc": "2.0", "id": req.ot_id, "error": { "code": code, "message": err } }).to_string());
-        return;
-    }
-
-    match req.kind {
-        PendingKind::Passthrough => {
-            let symbols = val.get("symbols").cloned().unwrap_or_else(|| json!([]));
-            session.feed(&json!({ "jsonrpc": "2.0", "id": req.ot_id, "result": { "symbols": symbols } }).to_string());
-        }
-        PendingKind::SymbolInfo => {
-            let ticker = val.get("ticker").and_then(Value::as_str).unwrap_or("");
-            if let Some(info) = val.get("info").cloned() {
-                if !ticker.is_empty() {
-                    state.cache.lock().unwrap().symbol_info.insert(ticker.to_string(), info.clone());
+            if need_head {
+                let target_to = to.min(crate::clock::now() as i64);
+                let head_count = match latest_t {
+                    Some(lt) => (((target_to - lt).max(0) / step) + 10).clamp(10, 5000) as usize,
+                    None => count_back,
+                };
+                match state
+                    .ws_rpc(json!({
+                        "action": "history",
+                        "symbol": ticker,
+                        "timeframe": mt5_tf,
+                        "to": to,
+                        "count": head_count
+                    }))
+                    .await
+                {
+                    Ok(WsReply::Bars(bars)) => {
+                        let got = bars.len();
+                        let floor = if got < head_count {
+                            bars.first().map(|b| b[0] as i64)
+                        } else {
+                            None
+                        };
+                        let db = state.db.clone();
+                        let sym = ticker.clone();
+                        let res = resolution.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            db_upsert_series_sync(&db, &sym, &res, &bars, floor)
+                        })
+                        .await;
+                        state
+                            .meta
+                            .lock()
+                            .unwrap()
+                            .head_synced
+                            .insert((ticker.clone(), resolution.clone()), Instant::now());
+                    }
+                    Err(e) => last_err = Some(e),
+                    _ => {}
                 }
-                session.feed(&json!({ "jsonrpc": "2.0", "id": req.ot_id, "result": info }).to_string());
-            } else {
-                session.feed(&json!({ "jsonrpc": "2.0", "id": req.ot_id, "error": { "code": -32004, "message": "Unknown symbol" } }).to_string());
             }
-        }
-        PendingKind::Bars { ticker, resolution, from, to, count_back } => {
-            let mut parsed = Vec::new();
-            if let Some(arr) = val.get("bars").and_then(Value::as_array) {
-                parsed.reserve(arr.len());
-                for row in arr {
-                    if let Some(a) = row.as_array() {
-                        if a.len() >= 6 {
-                            parsed.push([
-                                a[0].as_f64().unwrap_or(0.0),
-                                a[1].as_f64().unwrap_or(0.0),
-                                a[2].as_f64().unwrap_or(0.0),
-                                a[3].as_f64().unwrap_or(0.0),
-                                a[4].as_f64().unwrap_or(0.0),
-                                a[5].as_f64().unwrap_or(0.0),
-                            ]);
+
+            let (slice_after, still_need_tail, _, first_after, _) =
+                check_sqlite_cache(&state, &ticker, &resolution, from, to, count_back, step).await;
+            if need_tail && still_need_tail && last_err.is_none() {
+                if let Some(ft) = first_after.or(first_t) {
+                    let tail_to = if mt5_tf == "D1" { ft - 12 * 3600 } else { ft - 1 };
+                    let missing = count_back.saturating_sub(slice_after.len()).clamp(10, 5000);
+                    match state
+                        .ws_rpc(json!({
+                            "action": "history",
+                            "symbol": ticker,
+                            "timeframe": mt5_tf,
+                            "to": tail_to,
+                            "count": missing
+                        }))
+                        .await
+                    {
+                        Ok(WsReply::Bars(bars)) => {
+                            let got = bars.len();
+                            let floor = if got < missing {
+                                bars.first().map(|b| b[0] as i64).or(Some(ft))
+                            } else {
+                                None
+                            };
+                            let db = state.db.clone();
+                            let sym = ticker.clone();
+                            let res = resolution.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                db_upsert_series_sync(&db, &sym, &res, &bars, floor)
+                            })
+                            .await;
                         }
+                        Err(e) => last_err = Some(e),
+                        _ => {}
                     }
                 }
             }
 
-            let (slice, to_save) = {
-                let mut c = state.cache.lock().unwrap();
-                let key = (ticker.clone(), resolution.clone());
-                c.head_synced.insert(key.clone(), Instant::now());
-                let entry = c.bars.entry(key).or_default();
-                let changed = !parsed.is_empty();
-                merge_bars(entry, parsed);
-                let slice = slice_bars(entry, from, to, count_back);
-                let snapshot = if changed { Some(entry.clone()) } else { None };
-                (slice, snapshot)
-            };
-
-            if let Some(full) = to_save {
-                tokio::spawn(save_disk_bars_owned(ticker, resolution, full));
+            // let (out, _) = check_sqlite_cache(&state, &ticker, &resolution, from, to, count_back, step).await;
+            let (out, _, _, _, _) = check_sqlite_cache(&state, &ticker, &resolution, from, to, count_back, step).await;
+            if out.is_empty() {
+                if let Some(e) = last_err {
+                    session.feed(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e } }).to_string());
+                    return;
+                }
             }
-            session.feed(&json!({ "jsonrpc": "2.0", "id": req.ot_id, "result": { "bars": slice } }).to_string());
+            session.feed(&json!({ "jsonrpc": "2.0", "id": id, "result": { "bars": out } }).to_string());
+        }
+        _ => {
+            session.feed(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("Method not found: {method}") } }).to_string());
         }
     }
 }
 
-async fn save_disk_bars_owned(ticker: String, resolution: String, bars: Vec<[f64; 6]>) {
-    save_disk_bars(&ticker, &resolution, bars).await;
+fn handle_ws_text(state: &Arc<DirectState>, session: &Arc<InternalSession>, text: &str) {
+    let Ok(val) = serde_json::from_str::<Value>(text) else { return };
+    let kind = val.get("kind").and_then(Value::as_str).unwrap_or("");
+
+    if kind == "live" {
+        handle_live(state, session, &val);
+        return;
+    }
+
+    let Some(ws_id) = val.get("id").and_then(Value::as_str) else { return };
+    let Some(tx) = state.pending.lock().unwrap().remove(ws_id) else { return };
+
+    if let Some(err) = val.get("error").and_then(Value::as_str) {
+        let _ = tx.send(Err(err.to_string()));
+    } else {
+        let _ = tx.send(Ok(WsReply::Json(val)));
+    }
 }
 
-async fn handle_live(state: &Arc<DirectState>, session: &Arc<InternalSession>, val: &Value) {
+fn handle_ws_binary(state: &DirectState, bin: &[u8]) {
+    if bin.len() < 10 || &bin[..4] != b"GRHB" {
+        return;
+    }
+    let id_len = u16::from_le_bytes([bin[4], bin[5]]) as usize;
+    if bin.len() < 6 + id_len + 4 {
+        return;
+    }
+    let Ok(ws_id) = std::str::from_utf8(&bin[6..6 + id_len]) else { return };
+    let count_off = 6 + id_len;
+    let count = u32::from_le_bytes(bin[count_off..count_off + 4].try_into().unwrap()) as usize;
+    let data_off = count_off + 4;
+    if bin.len() < data_off + count * ROW_BYTES {
+        return;
+    }
+
+    let mut bars = Vec::with_capacity(count);
+    for chunk in bin[data_off..data_off + count * ROW_BYTES].chunks_exact(ROW_BYTES) {
+        let f = |i: usize| f64::from_le_bytes(chunk[i * 8..(i + 1) * 8].try_into().unwrap());
+        bars.push([f(0), f(1), f(2), f(3), f(4), f(5)]);
+    }
+    bars.sort_by(|a, b| a[0].total_cmp(&b[0]));
+
+    if let Some(tx) = state.pending.lock().unwrap().remove(ws_id) {
+        let _ = tx.send(Ok(WsReply::Bars(bars)));
+    }
+}
+
+fn handle_live(state: &Arc<DirectState>, session: &Arc<InternalSession>, val: &Value) {
     let Some(symbol) = val.get("symbol").and_then(Value::as_str) else { return };
     let Some(tf) = val.get("timeframe").and_then(Value::as_str) else { return };
     let Some(rates_val) = val.get("rates") else { return };
@@ -582,17 +732,13 @@ async fn handle_live(state: &Arc<DirectState>, session: &Arc<InternalSession>, v
         return;
     }
 
-    // Persist newly closed M1/D1 bars into memory + disk cache
     if rates.len() >= 2 {
         let res = if tf == "D1" { "1D" } else { "1" };
-        let closed: Vec<[f64; 6]> = rates[..rates.len() - 1].iter().map(MqlRate::to_bar).collect();
-        let to_save = {
-            let mut c = state.cache.lock().unwrap();
-            let entry = c.bars.entry((symbol.to_string(), res.to_string())).or_default();
-            merge_bars(entry, closed);
-            entry.clone()
-        };
-        tokio::spawn(save_disk_bars_owned(symbol.to_string(), res.to_string(), to_save));
+        let mut m = state.meta.lock().unwrap();
+        for r in &rates[..rates.len() - 1] {
+            m.pending_live_bars
+                .push((symbol.to_string(), res.to_string(), r.to_bar()));
+        }
     }
 
     let last = rates.last().unwrap();
@@ -628,9 +774,12 @@ async fn handle_live(state: &Arc<DirectState>, session: &Arc<InternalSession>, v
         Value::Object(obj)
     };
 
-    session.feed(&json!({
-        "jsonrpc": "2.0",
-        "method": "data.quote",
-        "params": quote
-    }).to_string());
+    session.feed(
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "data.quote",
+            "params": quote
+        })
+        .to_string(),
+    );
 }
