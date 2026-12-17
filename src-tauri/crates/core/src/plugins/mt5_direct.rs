@@ -1,13 +1,13 @@
 /*
- * Built-in direct MetaTrader 5 bridge ("mt5-direct") with SQLite (WAL + WITHOUT ROWID) cache:
- *  - Connects to GriffinFeedEA's mt5_feed_bridge.dll (ws://127.0.0.1:8765)
- *  - Binary history frames ("GRHB") -> zero JSON parsing for historical candles
- *  - SQLite disk cache (<cache_root>/mt5_direct/bars.db) via spawn_blocking
- *  - Serialized history_gate + head/tail gap filling + D1 shift-safe cursor
- *  - Batched 5s live-bar persistence + WebSocket Ping keepalive
+ * Built-in direct MetaTrader 5 bridge ("mt5-direct"):
+ *  - Offloads DST/UTC bar-time math (`BrokerClock` via chrono) from MQL5 to Linux Rust
+ *  - Caches full broker symbol catalog in RAM for instant zero-MT5-roundtrip searches
+ *  - Publishes "MT5 Market Watch" watchlist automatically on connect (`data.watchlists`)
+ *  - Binary history frames ("GRHB") -> SQLite (WAL + WITHOUT ROWID) via spawn_blocking
  */
 use super::hub::{Hub, InternalSession};
 use super::API_VERSION;
+use chrono::{DateTime, Datelike, NaiveDate};
 use futures_util::{SinkExt, StreamExt};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -21,13 +21,148 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 const PLUGIN_ID: &str = "mt5-direct";
-const PLUGIN_VERSION: &str = "1.3.0";
+const PLUGIN_VERSION: &str = "1.4.0";
 const DEFAULT_WS_URL: &str = "ws://127.0.0.1:8765";
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const ROW_BYTES: usize = 6 * 8;
 const DISK_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 
+// ----------------------------------------------------------------------------
+// Broker clock & DST conversion (offloaded from MQL5 to native Rust)
+// ----------------------------------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClockKind {
+    Utc,
+    Eet,
+    NyClose,
+    Fixed(i64),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BrokerClock {
+    kind: ClockKind,
+    current_offset_s: i64,
+}
+
+impl Default for BrokerClock {
+    fn default() -> Self {
+        Self { kind: ClockKind::NyClose, current_offset_s: 7200 }
+    }
+}
+
+fn sunday_of(year: i32, month: u32, n: u32) -> u32 {
+    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+    let first_sunday = 1 + (7 - first.weekday().num_days_from_sunday()) % 7;
+    if n > 0 {
+        return first_sunday + 7 * (n - 1);
+    }
+    let next_month = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap()
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1).unwrap()
+    };
+    let days = next_month.signed_duration_since(first).num_days() as u32;
+    let mut last = first_sunday;
+    while last + 7 <= days {
+        last += 7;
+    }
+    last
+}
+
+fn eu_summer(ts_server: i64) -> bool {
+    let Some(dt) = DateTime::from_timestamp(ts_server, 0) else { return false };
+    let (y, m, d) = (dt.year(), dt.month(), dt.day());
+    if !(3..=10).contains(&m) {
+        return false;
+    }
+    if (4..=9).contains(&m) {
+        return true;
+    }
+    let sun = sunday_of(y, m, 0);
+    if m == 3 { d >= sun } else { d < sun }
+}
+
+fn us_summer(ts_server: i64) -> bool {
+    let Some(dt) = DateTime::from_timestamp(ts_server, 0) else { return false };
+    let (y, m, d) = (dt.year(), dt.month(), dt.day());
+    if !(3..=11).contains(&m) {
+        return false;
+    }
+    if (4..=10).contains(&m) {
+        return true;
+    }
+    if m == 3 { d >= sunday_of(y, 3, 2) } else { d < sunday_of(y, 11, 1) }
+}
+
+impl BrokerClock {
+    fn detect(mode: &str, server_name: &str, offset_s: i64, server_now: i64) -> Self {
+        let off = ((offset_s as f64) / 1800.0).round() as i64 * 1800;
+        let kind = match mode.trim().to_ascii_lowercase().as_str() {
+            "utc" => ClockKind::Utc,
+            "eet" => ClockKind::Eet,
+            "nyclose" => ClockKind::NyClose,
+            _ => {
+                if off == 0 {
+                    ClockKind::Utc
+                } else if off == 7200 || off == 10800 {
+                    if server_name.contains("MetaQuotes") {
+                        ClockKind::Eet
+                    } else {
+                        let eu = (off == 10800) == eu_summer(server_now);
+                        let us = (off == 10800) == us_summer(server_now);
+                        if eu && !us { ClockKind::Eet } else { ClockKind::NyClose }
+                    }
+                } else {
+                    ClockKind::Fixed(off)
+                }
+            }
+        };
+        Self { kind, current_offset_s: off }
+    }
+
+    fn offset_at(&self, ts_server: i64) -> i64 {
+        match self.kind {
+            ClockKind::Utc => 0,
+            ClockKind::Eet => if eu_summer(ts_server) { 10800 } else { 7200 },
+            ClockKind::NyClose => if us_summer(ts_server) { 10800 } else { 7200 },
+            ClockKind::Fixed(off) => off,
+        }
+    }
+
+    fn to_utc(&self, ts_server: i64) -> i64 {
+        ts_server - self.offset_at(ts_server)
+    }
+
+    fn to_server(&self, ts_utc: i64) -> i64 {
+        ts_utc + self.offset_at(ts_utc + self.current_offset_s)
+    }
+
+    fn zone_and_shift(&self) -> (String, i32) {
+        match self.kind {
+            ClockKind::Utc => ("Etc/UTC".into(), 0),
+            ClockKind::Eet => ("Europe/Athens".into(), 0),
+            ClockKind::NyClose => ("America/New_York".into(), 7 * 3600),
+            ClockKind::Fixed(off) => {
+                let h = off / 3600;
+                let z = if h >= 0 { format!("Etc/GMT-{h}") } else { format!("Etc/GMT+{}", -h) };
+                (z, 0)
+            }
+        }
+    }
+
+    fn bar_time_to_utc(&self, ts_server: i64, daily: bool) -> i64 {
+        if !daily {
+            return self.to_utc(ts_server);
+        }
+        let (_, shift) = self.zone_and_shift();
+        self.to_utc(ts_server + shift as i64)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Data & State Types
+// ----------------------------------------------------------------------------
 #[derive(Debug, Clone, Deserialize)]
 struct MqlRate {
     time: i64,
@@ -42,10 +177,21 @@ struct MqlRate {
 }
 
 impl MqlRate {
-    fn to_bar(&self) -> [f64; 6] {
+    fn to_bar_with_time(&self, utc_time: i64) -> [f64; 6] {
         let vol = if self.real_volume > 0 { self.real_volume as f64 } else { self.tick_volume as f64 };
-        [self.time as f64, self.open, self.high, self.low, self.close, vol]
+        [utc_time as f64, self.open, self.high, self.low, self.close, vol]
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CatalogEntry {
+    t: String,
+    #[serde(default)]
+    d: String,
+    #[serde(default)]
+    k: String,
+    #[serde(default)]
+    mw: u8,
 }
 
 #[derive(Default, Clone)]
@@ -65,12 +211,15 @@ enum WsReply {
 struct MemMeta {
     head_synced: HashMap<(String, String), Instant>,
     symbol_info: HashMap<String, Value>,
+    catalog: Vec<CatalogEntry>,
     pending_live_bars: Vec<(String, String, [f64; 6])>,
 }
 
 struct DirectState {
     hub: Hub,
     db: Arc<Mutex<Connection>>,
+    clock_mode: String,
+    clock: Mutex<BrokerClock>,
     meta: Mutex<MemMeta>,
     quotes: Mutex<HashMap<String, QuoteState>>,
     subscribed: Mutex<HashSet<String>>,
@@ -117,6 +266,9 @@ impl DirectState {
     }
 }
 
+// ----------------------------------------------------------------------------
+// SQLite helpers
+// ----------------------------------------------------------------------------
 fn db_path() -> PathBuf {
     crate::data::cache_root().join("mt5_direct").join("bars.db")
 }
@@ -292,7 +444,7 @@ pub fn spawn(hub: Hub) {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_WS_URL.to_string());
-    let clock = std::env::var("MT5_SERVER_CLOCK")
+    let clock_mode = std::env::var("MT5_SERVER_CLOCK")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "auto".to_string());
@@ -308,6 +460,8 @@ pub fn spawn(hub: Hub) {
     let state = Arc::new(DirectState {
         hub,
         db,
+        clock_mode,
+        clock: Mutex::new(BrokerClock::default()),
         meta: Mutex::new(MemMeta::default()),
         quotes: Mutex::new(HashMap::new()),
         subscribed: Mutex::new(HashSet::new()),
@@ -324,7 +478,7 @@ pub fn spawn(hub: Hub) {
                 Ok((ws, _)) => {
                     logged_wait = false;
                     eprintln!("[mt5-direct] connected to {url}");
-                    run_session(state.clone(), ws, &clock).await;
+                    run_session(state.clone(), ws).await;
                     eprintln!("[mt5-direct] disconnected from {url}; retrying...");
                 }
                 Err(_) => {
@@ -339,18 +493,61 @@ pub fn spawn(hub: Hub) {
     });
 }
 
+async fn load_catalog_and_clock(state: Arc<DirectState>, session: Arc<InternalSession>) {
+    let Ok(WsReply::Json(resp)) = state.ws_rpc(json!({ "action": "catalog" })).await else {
+        return;
+    };
+    let server = resp.get("server").and_then(Value::as_str).unwrap_or("");
+    let offset_s = resp.get("offset_s").and_then(Value::as_i64).unwrap_or(7200);
+    let server_now = resp.get("server_now").and_then(Value::as_i64).unwrap_or_else(|| crate::clock::now() as i64 + offset_s);
+
+    let detected = BrokerClock::detect(&state.clock_mode, server, offset_s, server_now);
+    *state.clock.lock().unwrap() = detected;
+    eprintln!(
+        "[mt5-direct] broker server={server:?} clock={:?} offset={}s",
+        detected.kind, detected.current_offset_s
+    );
+
+    if let Some(syms_val) = resp.get("symbols") {
+        if let Ok(entries) = serde_json::from_value::<Vec<CatalogEntry>>(syms_val.clone()) {
+            let mw_tickers: Vec<String> = entries.iter().filter(|e| e.mw == 1).map(|e| e.t.clone()).collect();
+            let total = entries.len();
+            {
+                let mut m = state.meta.lock().unwrap();
+                m.catalog = entries;
+                m.symbol_info.clear();
+            }
+            eprintln!("[mt5-direct] cached {total} symbols ({} in Market Watch)", mw_tickers.len());
+
+            if !mw_tickers.is_empty() {
+                session.feed(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "data.watchlists",
+                        "params": {
+                            "watchlists": [{
+                                "id": "mt5-market-watch",
+                                "name": "MT5 Market Watch",
+                                "symbols": mw_tickers
+                            }]
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+}
+
 async fn run_session(
     state: Arc<DirectState>,
     ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    clock: &str,
 ) {
     let (mut ws_write, mut ws_read) = ws.split();
     let (ws_out_tx, mut ws_out_rx) = mpsc::unbounded_channel::<String>();
     {
         *state.ws_out_tx.lock().unwrap() = Some(ws_out_tx.clone());
     }
-
-    let _ = ws_out_tx.send(json!({ "action": "set_clock", "clock": clock }).to_string());
 
     let existing_syms: Vec<String> = state.subscribed.lock().unwrap().iter().cloned().collect();
     for sym in existing_syms {
@@ -361,6 +558,9 @@ async fn run_session(
     let (session, mut ot_rx, mut ot_closed) =
         state.hub.attach_internal(PLUGIN_ID, PLUGIN_VERSION, API_VERSION);
     let session = Arc::new(session);
+
+    // Fetch catalog & clock once in background upon connect
+    crate::rt::spawn(load_catalog_and_clock(state.clone(), session.clone()));
 
     let mut flush_tick = tokio::time::interval(DISK_FLUSH_INTERVAL);
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -506,6 +706,40 @@ async fn handle_request(
     match method {
         "data.search" => {
             let query = params.get("query").and_then(Value::as_str).unwrap_or("");
+            let q_up = query.trim().to_ascii_uppercase();
+
+            // Search in RAM catalog first (0ms, zero MT5 load)
+            let local_matches: Option<Vec<Value>> = {
+                let m = state.meta.lock().unwrap();
+                if m.catalog.is_empty() {
+                    None
+                } else {
+                    let rows = m
+                        .catalog
+                        .iter()
+                        .filter(|e| {
+                            q_up.is_empty()
+                                || e.t.to_ascii_uppercase().contains(&q_up)
+                                || e.d.to_ascii_uppercase().contains(&q_up)
+                        })
+                        .take(50)
+                        .map(|e| {
+                            json!({
+                                "ticker": e.t,
+                                "description": e.d,
+                                "type": e.k
+                            })
+                        })
+                        .collect();
+                    Some(rows)
+                }
+            };
+
+            if let Some(syms) = local_matches {
+                session.feed(&json!({ "jsonrpc": "2.0", "id": id, "result": { "symbols": syms } }).to_string());
+                return;
+            }
+
             match state.ws_rpc(json!({ "action": "search", "query": query })).await {
                 Ok(WsReply::Json(resp)) => {
                     let syms = resp.get("symbols").cloned().unwrap_or_else(|| json!([]));
@@ -525,7 +759,11 @@ async fn handle_request(
                 session.feed(&json!({ "jsonrpc": "2.0", "id": id, "result": cached }).to_string());
                 return;
             }
-            match state.ws_rpc(json!({ "action": "symbol_info", "symbol": ticker })).await {
+            let (zone, shift) = state.clock.lock().unwrap().zone_and_shift();
+            match state
+                .ws_rpc(json!({ "action": "symbol_info", "symbol": ticker, "shift": shift, "zone": zone }))
+                .await
+            {
                 Ok(WsReply::Json(resp)) => {
                     if let Some(info) = resp.get("info").cloned() {
                         state.meta.lock().unwrap().symbol_info.insert(ticker.to_string(), info.clone());
@@ -579,6 +817,8 @@ async fn handle_request(
                 return;
             }
 
+            let daily = mt5_tf == "D1";
+            let clk = *state.clock.lock().unwrap();
             let mut last_err: Option<String> = None;
 
             if need_head {
@@ -592,12 +832,15 @@ async fn handle_request(
                         "action": "history",
                         "symbol": ticker,
                         "timeframe": mt5_tf,
-                        "to": to,
+                        "to": clk.to_server(to),
                         "count": head_count
                     }))
                     .await
                 {
-                    Ok(WsReply::Bars(bars)) => {
+                    Ok(WsReply::Bars(mut bars)) => {
+                        for b in &mut bars {
+                            b[0] = clk.bar_time_to_utc(b[0] as i64, daily) as f64;
+                        }
                         let got = bars.len();
                         let floor = if got < head_count {
                             bars.first().map(|b| b[0] as i64)
@@ -627,19 +870,22 @@ async fn handle_request(
                 check_sqlite_cache(&state, &ticker, &resolution, from, to, count_back, step).await;
             if need_tail && still_need_tail && last_err.is_none() {
                 if let Some(ft) = first_after.or(first_t) {
-                    let tail_to = if mt5_tf == "D1" { ft - 12 * 3600 } else { ft - 1 };
+                    let tail_to_utc = if daily { ft - 12 * 3600 } else { ft - 1 };
                     let missing = count_back.saturating_sub(slice_after.len()).clamp(10, 5000);
                     match state
                         .ws_rpc(json!({
                             "action": "history",
                             "symbol": ticker,
                             "timeframe": mt5_tf,
-                            "to": tail_to,
+                            "to": clk.to_server(tail_to_utc),
                             "count": missing
                         }))
                         .await
                     {
-                        Ok(WsReply::Bars(bars)) => {
+                        Ok(WsReply::Bars(mut bars)) => {
+                            for b in &mut bars {
+                                b[0] = clk.bar_time_to_utc(b[0] as i64, daily) as f64;
+                            }
                             let got = bars.len();
                             let floor = if got < missing {
                                 bars.first().map(|b| b[0] as i64).or(Some(ft))
@@ -660,7 +906,6 @@ async fn handle_request(
                 }
             }
 
-            // let (out, _) = check_sqlite_cache(&state, &ticker, &resolution, from, to, count_back, step).await;
             let (out, _, _, _, _) = check_sqlite_cache(&state, &ticker, &resolution, from, to, count_back, step).await;
             if out.is_empty() {
                 if let Some(e) = last_err {
@@ -732,27 +977,34 @@ fn handle_live(state: &Arc<DirectState>, session: &Arc<InternalSession>, val: &V
         return;
     }
 
+    let daily = tf == "D1";
+    let clk = *state.clock.lock().unwrap();
+
     if rates.len() >= 2 {
-        let res = if tf == "D1" { "1D" } else { "1" };
+        let res = if daily { "1D" } else { "1" };
         let mut m = state.meta.lock().unwrap();
         for r in &rates[..rates.len() - 1] {
+            let utc = clk.bar_time_to_utc(r.time, daily);
             m.pending_live_bars
-                .push((symbol.to_string(), res.to_string(), r.to_bar()));
+                .push((symbol.to_string(), res.to_string(), r.to_bar_with_time(utc)));
         }
     }
 
     let last = rates.last().unwrap();
+    let last_utc = clk.bar_time_to_utc(last.time, daily);
+    let last_bar = last.to_bar_with_time(last_utc);
+
     let quote = {
         let mut quotes = state.quotes.lock().unwrap();
         let qs = quotes.entry(symbol.to_string()).or_default();
         if tf == "M1" {
-            qs.minute = Some(last.to_bar());
+            qs.minute = Some(last_bar);
             qs.price = Some(last.close);
-        } else if tf == "D1" {
+        } else if daily {
             if rates.len() >= 2 {
                 qs.prev_close = Some(rates[rates.len() - 2].close);
             }
-            qs.day = Some(last.to_bar());
+            qs.day = Some(last_bar);
             if qs.price.is_none() {
                 qs.price = Some(last.close);
             }
