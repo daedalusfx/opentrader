@@ -7,8 +7,9 @@ import { For, Show, type JSX } from "solid-js";
 import type { Drawing, LevelDef } from "lightweight-charts-drawing/core/types";
 import { VWAP_BAND_DEFAULTS } from "lightweight-charts-drawing/core/specs";
 import { levelFromPrice, positionLevels, positionRiskSize, POSITION_DEFAULTS } from "lightweight-charts-drawing/core/kinds/position";
+import { iconNode } from "../../chart/inline-icon";
 import { DialogRow } from "./controls";
-import { CheckField, DecimalInput, NativeSelect } from "../../../components/form";
+import { CheckField, DecimalInput, OptionSelect } from "../../../components/form";
 import { VolumeProfileInputRows } from "./volume-profile";
 import { POSITION_KINDS, PRICE_SOURCE_LABELS, QTY_PRECISION_OPTIONS, VWAP_SOURCES } from "./kind-config";
 import { type SettingsCx } from "./context";
@@ -54,7 +55,7 @@ export function inputsTab(cx: SettingsCx): JSX.Element {
           onChange={(v) => patchStyle({ useLowerDeviation: v })}
         />
         <DialogRow label="Source">
-          <NativeSelect class="drawing-settings-select"
+          <OptionSelect class="drawing-settings-select"
             value={PRICE_SOURCE_LABELS[props.drawing.style.regressionSource ?? "close"]}
             options={VWAP_SOURCES.map((k) => PRICE_SOURCE_LABELS[k])}
             onChange={(v) => {
@@ -102,7 +103,7 @@ export function inputsTab(cx: SettingsCx): JSX.Element {
               }}
             />
           </Show>
-          <NativeSelect class="drawing-settings-select"
+          <OptionSelect class="drawing-settings-select"
             value={props.drawing.style.riskDisplayMode === "money" ? moneyUnit() : "%"}
             options={["%", moneyUnit()]}
             onChange={(v) => setRiskMode(v === "%" ? "percents" : "money")}
@@ -149,7 +150,7 @@ export function inputsTab(cx: SettingsCx): JSX.Element {
           }}
         </For>
         <DialogRow label="QTY precision">
-          <NativeSelect class="drawing-settings-select"
+          <OptionSelect class="drawing-settings-select"
             value={QTY_PRECISION_OPTIONS.find((o) => o.value === (props.drawing.style.qtyPrecision ?? "default"))?.label ?? "Default"}
             options={QTY_PRECISION_OPTIONS.map((o) => o.label)}
             onChange={(v) => {
@@ -167,13 +168,13 @@ export function inputsTab(cx: SettingsCx): JSX.Element {
         {/* Study Inputs page: the group title is a 50 px row. */}
         <div class="drawing-settings-section-title tall">BANDS SETTINGS</div>
         <DialogRow label="Bands Calculation Mode">
-          <NativeSelect class="drawing-settings-select"
+          <OptionSelect class="drawing-settings-select"
             value={props.drawing.style.vwapBandsMode === "percent" ? "Percentage" : "Standard Deviation"}
             options={["Standard Deviation", "Percentage"]}
             onChange={(v) => patchStyle({ vwapBandsMode: v === "Percentage" ? "percent" : "stdev" })}
           />
           <span class="drawing-settings-info" title="Determines the units used to calculate the distance of the bands. When 'Percentage' is selected, a multiplier of 1 means 1%.">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18"><path fill="currentColor" d="M9 17A8 8 0 1 0 9 1a8 8 0 0 0 0 16Zm1-12a1 1 0 1 1-2 0 1 1 0 0 1 2 0ZM8.5 9.5H7V8h3v6H8.5V9.5Z" /></svg>
+            {iconNode("glyph-info-fill-18")}
           </span>
         </DialogRow>
         <For each={props.drawing.style.levels ?? VWAP_BAND_DEFAULTS}>
@@ -197,7 +198,7 @@ export function inputsTab(cx: SettingsCx): JSX.Element {
           group. */}
         <div class="drawing-settings-group-sep" />
         <DialogRow label="Source">
-          <NativeSelect class="drawing-settings-select"
+          <OptionSelect class="drawing-settings-select"
             value={PRICE_SOURCE_LABELS[props.drawing.style.vwapSource ?? "hlc3"]}
             options={VWAP_SOURCES.map((k) => PRICE_SOURCE_LABELS[k])}
             onChange={(v) => {

@@ -1,6 +1,6 @@
 {
   "name": "opentrader",
-  "version": "0.6.3",
+  "version": "0.6.10",
   "description": "Free, open-source desktop charting and trading app (Rust + SolidJS).",
   "private": true,
   "type": "module",
@@ -33,7 +33,7 @@
     "url": "https://github.com/deepentropy/opentrader.git"
   },
   "config": {
-    "drawingRef": "v0.11.2"
+    "drawingRef": "v0.12.1"
   },
   "overrides": {
     "lightweight-charts-indicators": {
@@ -48,9 +48,9 @@
     "fancy-canvas": "^2.1.0",
     "flag-icons": "^7.5.0",
     "lightweight-charts": "^5.4.0",
-    "lightweight-charts-indicators": "^0.29.0",
+    "lightweight-charts-indicators": "^0.30.0",
     "monaco-editor": "^0.55.1",
-    "oakscriptjs": "^0.27.1",
+    "oakscriptjs": "^0.29.0",
     "solid-js": "^1.9.3"
   },
   "devDependencies": {

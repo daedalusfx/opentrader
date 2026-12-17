@@ -157,8 +157,10 @@ export function appearanceOptions(t: ReturnType<typeof readChartTokens>) {
       background,
       textColor: t.scaleTextColor,
       fontSize: t.scaleFontSize,
-      // No logo on the chart: the library's attribution notice and link are
-      // in the README ("Third-party notices"), as its licence allows.
+      // No logo on the chart: the library's attribution notice and link, which
+      // its licence asks for where the users see them, are in Settings > About
+      // ("Open-source notices"), on the website's legal page and under each
+      // embedded chart (public/embed.js); src/data/open-source-notices.ts.
       attributionLogo: false,
       // The library defaults are light-theme (#E0E3EB separator) — theme the
       // stacked-pane divider like the rest of the chrome.
@@ -189,6 +191,10 @@ export function appearanceOptions(t: ReturnType<typeof readChartTokens>) {
     },
     rightPriceScale: { ...scaleOpts, visible: !onLeft },
     leftPriceScale: { ...scaleOpts, visible: onLeft },
+    // The scales without an axis (a study or compared symbol on no scale, the extra axes) keep the pane's margins
+    // too (reference), not the library's 20% / 10%. A study with margins of its own (Volume, a script's declared
+    // ones) sets them on its scale again when it is redrawn after this.
+    overlayPriceScales: { scaleMargins: scaleOpts.scaleMargins },
     // A series with no scale id takes the chosen side even while the other
     // side is shown too (the series in a study pane, a compared symbol on a
     // new price scale).

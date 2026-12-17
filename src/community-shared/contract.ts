@@ -36,7 +36,7 @@ export type QueueReason = ReportReason | "appeal";
 export const CONTACT_KINDS = ["illegal", "appeal", "authority", "other"] as const;
 export type ContactKind = (typeof CONTACT_KINDS)[number];
 
-export type NoticeKind = "reply" | "removed" | "banned" | "proposal" | "idea" | "status";
+export type NoticeKind = "reply" | "removed" | "banned" | "proposal" | "idea" | "status" | "post";
 
 export type CommunityKind = "ticker" | "theme";
 
@@ -50,6 +50,8 @@ export type Community = {
   post_count: number;
   min_account_days: number;
   followed: boolean;
+  /** A notification for each new post here. */
+  belled: boolean;
   is_mod: boolean;
 };
 
@@ -213,8 +215,11 @@ export type Comment = {
   by_op: boolean;
   kind: ReplyKind | null;
   body: string;
+  /** Thumbs up and down. */
   useful_count: number;
+  flag_count: number;
   my_useful: boolean;
+  my_down: boolean;
   created_at: number;
   edited_at: number | null;
   deleted: boolean;
@@ -242,6 +247,8 @@ export type Me = {
   user: { id: string; name: string; role: string; created_at: number; banned_until: number | null; ban_reason: string | null; post_checked: boolean; bio: string };
   moderates: string[] | "all";
   follows: CommunityRef[];
+  /** An administrator's: the address that gets an e-mail for each member's post and reply, or null (off). */
+  mail_alerts?: string | null;
 };
 
 export type Sort = "useful" | "new";
@@ -264,7 +271,7 @@ export type Quote = { last: number; change: number | null; change_pct: number | 
 /** The company behind a ticker. */
 export type TickerReference = { name: string; exchange: string; sector: string; type: string };
 export type TickerView = {
-  community: { id: string; title: string; post_count: number; followed: boolean };
+  community: { id: string; title: string; post_count: number; followed: boolean; belled: boolean };
   ticker: string;
   reference: TickerReference | null;
   quote: Quote | null;
@@ -335,6 +342,8 @@ export type Notice = {
   created_at: number;
   read_at: number | null;
   post_title: string | null;
+  /** Where the post is (a new post's notice). */
+  community_title: string | null;
 };
 
 /** A line of a community's public moderation log. */

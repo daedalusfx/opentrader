@@ -15,27 +15,60 @@ import { CommunityError, api, imageUrl, type Comment, type Idea, type Post, type
 import { withPostingCheck } from "../data/community/posting-check";
 import { me } from "../data/community/session";
 import { showConfirm } from "../components/Dialogs";
-import { BanForm, ErrorBanner, MarkdownBody, PostingCheckPrompt, ReasonForm, ReportForm, Thumb, errorText } from "../community-shared/parts";
+import { BanForm, ErrorBanner, MarkdownBody, PostingCheckPrompt, ReasonForm, ReportForm, Thumb, copyCodeTool, errorText, growToText } from "../community-shared/parts";
 import { KINDS, KIND_LABEL, createPostThread, type FormKind } from "../community-shared/post-thread";
 import { SnapshotPicker } from "./SnapshotPicker";
 import { BacktestBody } from "./Backtest";
 import { SuggestedBy, SupportButton } from "./SuggestionsPage";
-import { go, navigate } from "./router";
+import { go, navigate, route } from "./router";
 import {
-  Avatar, DirTag, FOG, OriginTag, Pills, STATUS_LABEL, StatusTag, TYPE_LABEL, UserLink, age, communityHref, date, dateTime, day, fmtPct, fmtR, ideaState, outcome, price, rColor, recordLine, recordLong, signInPath, tfLong, tfShort, tickerName,
+  Avatar, DirTag, FOG, OriginTag, Pills, STATUS_LABEL, StatusTag, TYPE_LABEL, UserLink, age, communityHref, date, dateTime, day, fmtPct, fmtR, ideaState, outcome, postHref, price, rColor, recordLine, recordLong, signInPath, tfLong, tfShort, tickerName,
 } from "./ui";
+import { IconSvg } from "../components/Icon";
 
 const APP_URL = "https://opentrader.markets/download.html";
-
-const THUMBS: Reason[] = ["up", "down"];
 
 /** A speech bubble: the post's replies. */
 function CommentIcon() {
   return (
-    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M21 12a8 8 0 0 1-11.8 7L4 20.5l1.4-4.6A8 8 0 1 1 21 12Z" />
-    </svg>
+    <IconSvg name="ui-chat-circle-17" />
   );
+}
+
+/** Thumbs up and down with the score between them: a post's and a reply's. */
+function Vote(props: { up: boolean; down: boolean; up_count: number; down_count: number; own: boolean; what: "post" | "reply"; small?: boolean; onRate: (r: Reason) => void }) {
+  const button = (r: Reason) => {
+    const on = () => (r === "up" ? props.up : props.down);
+    const label = r === "up" ? "Useful" : "Not useful";
+    return (
+      <button type="button" class={"cs-vote-btn" + (on() ? " is-on" : "")} aria-pressed={on()} aria-label={label} title={props.own ? `Readers rate a ${props.what}, not its author` : label} disabled={props.own} onClick={() => props.onRate(r)}>
+        <Thumb down={r === "down"} />
+      </button>
+    );
+  };
+  return (
+    <div class={"cs-vote" + (props.small ? " is-small" : "") + (props.up ? " is-up" : props.down ? " is-down" : "")}>
+      {button("up")}
+      <span class="cs-vote-n" title={`${props.up_count} useful, ${props.down_count} not useful`}>{props.up_count - props.down_count}</span>
+      {button("down")}
+    </div>
+  );
+}
+
+/** Copies a link to the post or a reply; reads "Copied" a moment. Without clipboard access the link is shown, to
+ *  copy by hand. */
+function CopyLink(props: { url: () => string }) {
+  const [copied, setCopied] = createSignal(false);
+  const copy = () => {
+    const url = props.url();
+    const byHand = () => window.prompt("Copy this link", url);
+    if (!navigator.clipboard) return void byHand();
+    navigator.clipboard.writeText(url).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }, byHand);
+  };
+  return <button type="button" class="cs-act" onClick={copy}>{copied() ? "Copied" : "Copy link"}</button>;
 }
 
 /** "daily close > 148.20", "trade < 52.00": what triggers the entry. */
@@ -87,6 +120,19 @@ export function PostPage(props: { id: string }) {
     if (!d) return;
     setSupported(!!d.supported);
     document.title = `${d.post.title} · ${tickerName(d.post.community.id)} · OpenTrader Community`;
+    // Reached by another of its addresses (/p/<id>, a link written before its title was edited): its own one shows.
+    const own = postHref(d.post);
+    if (route().page === "post" && location.pathname !== own) history.replaceState(history.state, "", own + location.search + location.hash);
+    // A reply's link (#comment-<id>): the reply in view, marked a moment, once the replies are drawn.
+    const linked = /^#comment-([a-z0-9]+)$/.exec(location.hash)?.[1];
+    if (linked)
+      setTimeout(() => {
+        const el = document.getElementById(`comment-${linked}`);
+        if (!el) return;
+        el.scrollIntoView({ block: "center" });
+        el.classList.add("is-linked");
+        setTimeout(() => el.classList.remove("is-linked"), 2500);
+      });
   });
 
   const [authorIdeas] = createResource(
@@ -104,7 +150,8 @@ export function PostPage(props: { id: string }) {
   // Replies: the top ones sorted, each with all its answers under it (oldest first).
   const tops = createMemo(() => {
     const top = comments.list.filter((c) => !c.parent_id);
-    return sort() === "useful" ? [...top].sort((a, b) => b.useful_count - a.useful_count || a.created_at - b.created_at) : top;
+    const score = (c: Comment) => c.useful_count - c.flag_count;
+    return sort() === "useful" ? [...top].sort((a, b) => score(b) - score(a) || a.created_at - b.created_at) : top;
   });
   const under = createMemo(() => {
     const byId = new Map(comments.list.map((c) => [c.id, c]));
@@ -173,7 +220,7 @@ export function PostPage(props: { id: string }) {
     const [text, setText] = createSignal(ep.initial ?? "");
     return (
       <div class="cs-inline-form" onClick={(e) => e.stopPropagation()}>
-        <textarea class="cs-textarea" placeholder={ep.placeholder} value={text()} onInput={(e) => setText(e.currentTarget.value)} ref={(el) => setTimeout(() => el.focus())} />
+        <textarea class="cs-textarea" placeholder={ep.placeholder} value={text()} onInput={(e) => { setText(e.currentTarget.value); growToText(e.currentTarget); }} ref={(el) => setTimeout(() => { growToText(el); el.focus(); })} />
         <div class="cs-row">
           <button type="button" class="cs-btn is-primary" disabled={busy() || !text().trim()} onClick={() => ep.onSubmit(text())}>{ep.action}</button>
           <button type="button" class="cs-btn" onClick={() => setOpen(null)}>Cancel</button>
@@ -182,11 +229,18 @@ export function PostPage(props: { id: string }) {
     );
   };
 
-  /** Edit, delete, report, and the moderators' actions on a post or a reply. */
+  /** The post's address with the site's; a reply's is the post's with its place (#comment-<id>). */
+  const linkOf = (type: "post" | "comment", id: string) => `${location.origin}${post.p ? postHref(post.p) : `/p/${id}`}${type === "comment" ? `#comment-${id}` : ""}`;
+
+  /** Copy link, edit, delete, report, and the moderators' actions on a post or a reply. */
   const Actions = (ap: { type: "post" | "comment"; id: string; own: boolean; deleted: boolean; removed: boolean; author: string | null; body: string; target: "post" | Comment }) => (
     <>
+      <Show when={!ap.deleted}><CopyLink url={() => linkOf(ap.type, ap.id)} /></Show>
       <Show when={ap.own && !ap.deleted && !ap.removed}>
-        <button type="button" class="cs-act" onClick={() => toggle(ap.id, "edit")}>Edit</button>
+        {/* A post is edited on its own page, where the whole text is in view; a reply in place. */}
+        <Show when={ap.type === "post"} fallback={<button type="button" class="cs-act" onClick={() => toggle(ap.id, "edit")}>Edit</button>}>
+          <a class="cs-act" href={`/p/${ap.id}/edit`} onClick={go(`/p/${ap.id}/edit`)}>Edit</a>
+        </Show>
         <button type="button" class="cs-act" onClick={() => remove(ap.target)}>Delete</button>
       </Show>
       <Show when={!ap.own && !ap.deleted}>
@@ -237,7 +291,7 @@ export function PostPage(props: { id: string }) {
     return (
       <>
         <Show when={c().removed}><Removed type="comment" id={c().id} reason={c().removed_reason} own={c().own} /></Show>
-        <Show when={c().deleted} fallback={<Show when={c().body}><MarkdownBody text={c().body} class="cs-reply-text" /></Show>}>
+        <Show when={c().deleted} fallback={<Show when={c().body}><MarkdownBody text={c().body} class="cs-reply-text" codeTools={(code) => [copyCodeTool(code)]} /></Show>}>
           <p class="cs-fog">[deleted]</p>
         </Show>
         <Show when={c().image_url}>
@@ -255,7 +309,7 @@ export function PostPage(props: { id: string }) {
     const answers = () => under().get(c().id) ?? [];
     const accepted = () => post.p?.answer_id === c().id;
     return (
-      <div class={"cs-reply" + (accepted() ? " is-answer" : "")}>
+      <div id={`comment-${c().id}`} class={"cs-reply" + (accepted() ? " is-answer" : "")}>
         <Avatar name={c().author} />
         <div class="cs-reply-main">
           <div class="cs-reply-head">
@@ -268,9 +322,9 @@ export function PostPage(props: { id: string }) {
           </div>
           <ReplyBody c={c()} />
           <div class="cs-reply-acts">
-            <button type="button" class={"cs-act" + (c().my_useful ? " is-on" : "")} aria-pressed={c().my_useful} disabled={c().own || c().deleted} onClick={() => useful(c())}>
-              <strong>{c().useful_count}</strong> useful
-            </button>
+            <Show when={!c().deleted && !c().removed}>
+              <Vote small what="reply" up={c().my_useful} down={c().my_down} up_count={c().useful_count} down_count={c().flag_count} own={c().own} onRate={(r) => useful(c(), r)} />
+            </Show>
             <Show when={!post.p?.locked && !c().deleted}>
               <button type="button" class="cs-act is-link" onClick={needUser(() => toggle(c().id, "reply"))}>Reply</button>
             </Show>
@@ -282,14 +336,16 @@ export function PostPage(props: { id: string }) {
           <Forms type="comment" id={c().id} body={c().body} author={c().author} target={c()} />
           <For each={answers()}>
             {(a) => (
-              <div class={"cs-answer" + (a.by_op ? " is-op" : "")}>
+              <div id={`comment-${a.id}`} class={"cs-answer" + (a.by_op ? " is-op" : "")}>
                 <div class="cs-reply-head">
                   <UserLink name={a.author} />
                   <Show when={a.by_op} fallback={<span class="cs-fog">{age(a.created_at)}</span>}><span class="cs-type is-idea">Author</span></Show>
                 </div>
                 <ReplyBody c={a} />
                 <div class="cs-reply-acts">
-                  <button type="button" class={"cs-act" + (a.my_useful ? " is-on" : "")} aria-pressed={a.my_useful} disabled={a.own || a.deleted} onClick={() => useful(a)}><strong>{a.useful_count}</strong> useful</button>
+                  <Show when={!a.deleted && !a.removed}>
+                    <Vote small what="reply" up={a.my_useful} down={a.my_down} up_count={a.useful_count} down_count={a.flag_count} own={a.own} onRate={(r) => useful(a, r)} />
+                  </Show>
                   <Show when={!post.p?.locked && !a.deleted}><button type="button" class="cs-act is-link" onClick={needUser(() => toggle(a.id, "reply"))}>Reply</button></Show>
                   <Actions type="comment" id={a.id} own={a.own} deleted={a.deleted} removed={a.removed} author={a.author} body={a.body} target={a} />
                 </div>
@@ -454,7 +510,7 @@ export function PostPage(props: { id: string }) {
             </Show>
             <Show when={p().type === "postmortem" && p().linked}>
               <div class="cs-status">
-                <span>Linked idea: <a href={`/p/${p().linked!.id}`} onClick={go(`/p/${p().linked!.id}`)}>{p().linked!.title ?? "an idea"}</a></span>
+                <span>Linked idea: <a href={postHref(p().linked!)} onClick={go(postHref(p().linked!))}>{p().linked!.title ?? "an idea"}</a></span>
                 <Show when={p().linked!.result_r != null}><span class="cs-strong" style={{ color: rColor(p().linked!.result_r) }}>{fmtR(p().linked!.result_r)}</span></Show>
               </div>
             </Show>
@@ -472,7 +528,7 @@ export function PostPage(props: { id: string }) {
                     </span>
                     <a href={`opentrader://post/${p().id}`} onClick={openInApp} title="Opens the post and its chart in the OpenTrader app">
                       Open in OpenTrader
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10" /><path d="M7 17 17 7" /></svg>
+                      <IconSvg name="ui-arrow-up-right-13" />
                     </a>
                   </div>
                   <Show when={noApp()}>
@@ -483,27 +539,14 @@ export function PostPage(props: { id: string }) {
               </figure>
             </Show>
 
-            <Show when={p().backtest} fallback={<Show when={p().body}><MarkdownBody text={p().body} class="cs-post-body" /></Show>}>
+            <Show when={p().backtest} fallback={<Show when={p().body}><MarkdownBody text={p().body} class="cs-post-body" codeTools={(code) => [copyCodeTool(code)]} /></Show>}>
               <BacktestBody post={p()} />
             </Show>
             <Show when={p().source_url}><p class="cs-note">Imported test content · <a href={p().source_url!}>source</a></p></Show>
             {/* The post's bar: thumbs with the score between them, the replies (a click opens the reply box), the actions. */}
             <div class="cs-post-acts cs-postbar">
               <Show when={!p().suggestion && !p().deleted && !p().removed}>
-                <div class={"cs-vote" + (ratings().mine.includes("up") ? " is-up" : ratings().mine.includes("down") ? " is-down" : "")}>
-                  <For each={THUMBS}>
-                    {(r) => {
-                      const mine = () => ratings().mine.includes(r);
-                      const label = r === "up" ? "Useful" : "Not useful";
-                      const button = (
-                        <button type="button" class={"cs-vote-btn" + (mine() ? " is-on" : "")} aria-pressed={mine()} aria-label={label} title={p().own ? "Readers rate a post, not its author" : label} disabled={p().own} onClick={() => rate(r)}>
-                          <Thumb down={r === "down"} />
-                        </button>
-                      );
-                      return r === "up" ? <>{button}<span class="cs-vote-n" title={`${p().useful_count} useful, ${p().flag_count} not useful`}>{p().useful_count - p().flag_count}</span></> : button;
-                    }}
-                  </For>
-                </div>
+                <Vote what="post" up={ratings().mine.includes("up")} down={ratings().mine.includes("down")} up_count={p().useful_count} down_count={p().flag_count} own={p().own} onRate={rate} />
               </Show>
               <button type="button" class={"cs-bar-btn" + (composing() ? " is-on" : "")} aria-expanded={composing()} title={p().locked ? "Locked: no new replies" : "Reply"}
                 onClick={() => (p().locked || p().deleted || p().removed ? document.getElementById("cs-replies")?.scrollIntoView({ behavior: "smooth" }) : needUser(() => setComposing((x) => !x))())}>
@@ -511,7 +554,6 @@ export function PostPage(props: { id: string }) {
               </button>
               <Actions type="post" id={p().id} own={p().own} deleted={p().deleted} removed={p().removed} author={p().author} body={p().body} target="post" />
             </div>
-            <Show when={isPost("edit")}><Editor initial={p().body} placeholder="Text" action="Save" onSubmit={(t) => saveEdit("post", t)} /></Show>
             <Show when={isPost("report")}><ReportForm type="post" id={p().id} onDone={() => setOpen(null)} /></Show>
             <Show when={isPost("remove")}><ReasonForm title="Remove this post" action="Remove" danger onCancel={() => setOpen(null)} onSubmit={(r) => moderate("remove", "post", p().id, r)} /></Show>
             <Show when={isPost("appeal")}>
@@ -594,11 +636,11 @@ export function PostPage(props: { id: string }) {
             </Show>
             <Show when={p().author && !p().author_bot && !p().suggestion && !p().backtest}>
               <section>
-                <h5>{p().author}'s last {Math.max(1, (authorIdeas() ?? []).length)} idea{(authorIdeas() ?? []).length === 1 ? "" : "s"}</h5>
+                <h5>{(authorIdeas() ?? []).length ? `${p().author}'s last ${authorIdeas()!.length === 1 ? "idea" : `${authorIdeas()!.length} ideas`}` : `${p().author}'s ideas`}</h5>
                 <div class="cs-note">Every idea counts, including the bad ones.</div>
-                <For each={authorIdeas() ?? []} fallback={<div class="cs-ruled-row cs-fog">No other idea yet.</div>}>
+                <For each={authorIdeas() ?? []} fallback={authorIdeas() && <div class="cs-ruled-row cs-fog">No other idea yet.</div>}>
                   {(a) => (
-                    <a class="cs-ideas-row" href={`/p/${a.id}`} onClick={go(`/p/${a.id}`)}>
+                    <a class="cs-ideas-row" href={postHref(a)} onClick={go(postHref(a))}>
                       <strong>{tickerName(a.community.id)}</strong>
                       <span class="cs-fog">{a.idea ? outcome(a.idea).split(" · ")[0] : ""}</span>
                       <strong style={{ color: a.idea && a.idea.status !== "pending" ? rColor(a.idea.result_r) : FOG }}>{a.idea?.result_r != null ? fmtR(a.idea.result_r) : "—"}</strong>
@@ -609,9 +651,9 @@ export function PostPage(props: { id: string }) {
             </Show>
             <section>
               <h5>{p().suggestion ? "Other open suggestions" : `Also on ${ticker()}`}</h5>
-              <For each={related() ?? []} fallback={<div class="cs-ruled-row cs-fog">Nothing else yet.</div>}>
+              <For each={related() ?? []} fallback={related() && <div class="cs-ruled-row cs-fog">Nothing else yet.</div>}>
                 {(x) => (
-                  <a class="cs-ruled-row cs-q" href={`/p/${x.id}`} onClick={go(`/p/${x.id}`)}>
+                  <a class="cs-ruled-row cs-q" href={postHref(x)} onClick={go(postHref(x))}>
                     <div class="cs-label">
                       {x.suggestion
                         ? `${STATUS_LABEL[x.suggestion.status]} · ${x.useful_count} supporter${x.useful_count === 1 ? "" : "s"}`

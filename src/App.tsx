@@ -65,7 +65,7 @@ import { SCREENER_PLACE_EVENT } from "./window/screener/ScreenerPanel";
 import { SCREENER_PICK_EVENT } from "./window/screener/ScreenerWindow";
 import { listen } from "@tauri-apps/api/event";
 import { CHART_TYPE_IDS, chartTypeAllowed, rememberSingleValueType, type ChartTypeId } from "./window/chart/chart-types";
-import { forgetTickerInfo, isAdjusted, setAdjusted, isEconomicSymbol, tickCount, isChartableResolution, isFullSymbol, isIntradayInterval, isIntradayResolution, symbolServesResolution, tickerOf, toFullSymbol, type SessionId } from "./data/datafeed";
+import { forgetTickerInfo, isAdjusted, setAdjusted, isEconomicSymbol, tickCount, isChartableResolution, isFullSymbol, isIntradayInterval, isIntradayResolution, symbolServesResolution, tickerOf, shownTicker, closedListingOf, toFullSymbol, type SessionId } from "./data/datafeed";
 import { displayTimeZone } from "./data/session";
 import { tradeJournal } from "./data/trade-journal";
 import { chartFrame } from "./data/trade-journal-calc";
@@ -565,15 +565,24 @@ function App() {
     return s && isFullSymbol(s) ? s : undefined;
   };
 
-  // Trade journal: a trade goes to the active chart (its symbol, the interval
-  // that fits it when asked), then the chart frames it once loaded.
+  // Trade journal: a trade goes to every chart of the tab (its symbol; the
+  // interval that fits it, when asked, on the active chart), then each chart
+  // frames it at its own interval once its bars are in.
   tradeJournal.setNavigator((r) => {
     batch(() => {
-      if (symbol() !== r.symbol) setSymbol(r.symbol);
+      if (activeTab().panes.some((p) => p.symbol !== r.symbol)) {
+        undoablePaneChange("symbol", "change symbol", () => patchAllPanes({ symbol: r.symbol }));
+        broadcastLink("symbol", r.symbol);
+      }
       if (r.interval && r.interval !== interval() && symbolServesResolution(r.symbol, r.interval)) setInterval(r.interval);
     });
-    const { from, to } = chartFrame(r, interval());
-    emitAppEvent("chart-show-range", { from, to, replayAt: r.replayAt, done: r.onFramed });
+    const tab = activeTab();
+    tab.panes.forEach((p, i) => {
+      const { from, to } = chartFrame(r, p.interval);
+      // Bar Replay and the caller's wait belong to the active chart.
+      const own = i === tab.activePane ? { replayAt: r.replayAt, done: r.onFramed } : {};
+      emitAppEvent("chart-show-range", { from, to, paneIndex: i, series: `${p.symbol}|${p.interval}`, ...own });
+    });
   });
   onCleanup(() => tradeJournal.setNavigator(null));
 
@@ -986,22 +995,42 @@ function App() {
         openSymbolSearch(null);
       },
     },
-    Toolbar: (p) => (
-      <HeaderToolbar
-        embed={{ symbolSearch: false, snapshot: false, compare: false }}
-        interval={p.pane.interval}
-        chartType={p.pane.chartType}
-        onChartTypeChange={setChartType}
-        chartTypeAvailable={(id) => chartTypeAllowed(id, isEconomicSymbol(p.pane.symbol), tickCount(p.pane.interval))}
-        onIntervalChange={setInterval}
-        intervalAvailable={(id) => symbolServesResolution(p.pane.symbol, id)}
-        onMenuOpen={openMenuAt}
-        onOpenIndicators={() => {
-          setIndicatorsParent(null);
-          setIndicatorsDialogOpen(true);
-        }}
-      />
-    ),
+    Toolbar: (p) => {
+      // The layout picker is the window's own: its templates are those of a chart tab, for the window's charts.
+      const [layoutMenu, setLayoutMenu] = createSignal<DOMRect | null>(null);
+      return (
+        <>
+          <HeaderToolbar
+            embed={{ symbolSearch: false, snapshot: false, compare: false, layout: true }}
+            interval={p.pane.interval}
+            chartType={p.pane.chartType}
+            layout={p.layout}
+            onChartTypeChange={setChartType}
+            chartTypeAvailable={(id) => chartTypeAllowed(id, isEconomicSymbol(p.pane.symbol), tickCount(p.pane.interval))}
+            onIntervalChange={setInterval}
+            intervalAvailable={(id) => symbolServesResolution(p.pane.symbol, id)}
+            onMenuOpen={(id, anchor) => (id === "layout-setup" ? setLayoutMenu((open) => (open ? null : anchor)) : openMenuAt(id, anchor))}
+            onOpenIndicators={() => {
+              setIndicatorsParent(null);
+              setIndicatorsDialogOpen(true);
+            }}
+          />
+          <Show when={layoutMenu()}>
+            {(anchor) => (
+              <HeaderMenu
+                menu={HEADER_MENUS["layout-setup"]}
+                menuId="layout-setup"
+                anchor={anchor()}
+                selectedRowId={variantIdForLayout(p.layout)}
+                layoutSync={false}
+                onSelect={(rowId) => p.onLayout(layoutFromVariantId(rowId))}
+                onClose={() => setLayoutMenu(null)}
+              />
+            )}
+          </Show>
+        </>
+      );
+    },
     DrawingBar: (p) => <AppDrawingToolbar collapsed={p.collapsed} hotkeys={false} />,
     update: (tabId, patch) => appTabs.patchTab(tabId, patch),
   };
@@ -1087,7 +1116,8 @@ function App() {
               }
             : undefined
         }
-        symbol={tickerOf(symbol())}
+        symbol={shownTicker(symbol())}
+        closedSymbol={closedListingOf(symbol())?.last}
         interval={interval()}
         chartType={chartType()}
         onChartTypeChange={setChartType}
@@ -1136,7 +1166,7 @@ function App() {
           // 4px separator under the header toolbar — the whole body row
           // (drawing toolbar + chart + rail) sits 4px below the header, the gap
           // revealing the #2e2e2e window background. Mirrors mock `.chart-area`.
-          "border-top": "4px solid var(--color-widget-border)",
+          "border-top": "4px solid var(--ot-line-faint)",
         }}
       >
         {/* The drawing toolbar, and the tab on its edge that hides and shows it (also the main menu's Drawings panel). */}
@@ -1154,10 +1184,10 @@ function App() {
             // 4px gutters framing the chart on the left (drawing toolbar) and
             // right (watchlist rail) — same #2e2e2e seam as the top. Bottom is
             // the window edge (no gutter). Mirrors mock `.chart-pane`.
-            "border-inline": "4px solid var(--color-widget-border)",
+            "border-inline": "4px solid var(--ot-line-faint)",
             // Painted so the 2px seam above the bottom bar (its margin-top)
             // and the rounded chart-card corners show the window background.
-            "background-color": "var(--color-widget-border)",
+            "background-color": "var(--ot-line-faint)",
           }}
         >
           {/* A Script Lab tab (#444): the editor at the start of its chart, the Lab panel at its end. */}
@@ -1189,7 +1219,17 @@ function App() {
             <For each={gridTabIds()}>
               {(tabId) => (
             <Show when={tabById().get(tabId)}>
-              {(tab) => (
+              {(shownTab) => {
+                // Closing a tab ends this <Show> in the same update as its chart's last reads, and the accessor
+                // then throws "Stale read from <Show>" (app error reports, closing tabs): those reads take the tab
+                // as it last was.
+                let last = untrack(shownTab);
+                const tab = () => {
+                  const t = tabById().get(tabId);
+                  if (t) last = t;
+                  return last;
+                };
+                return (
             <ChartGrid
               shown={tabId === activeTabId()}
               tabId={tabId}
@@ -1234,7 +1274,8 @@ function App() {
               setSelectedDrawingId={setSelectedDrawingId}
               toggleSelectedDrawing={toggleSelectedDrawing}
             />
-              )}
+                );
+              }}
             </Show>
               )}
             </For>

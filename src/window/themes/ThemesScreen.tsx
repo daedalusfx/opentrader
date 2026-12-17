@@ -15,7 +15,7 @@ import { LoadingWheel } from "../../components/LoadingWheel";
 import { SegmentedControl } from "../../components/SegmentedControl";
 import { Icon } from "../../components/Icon";
 import { toFullSymbol } from "../../data/datafeed";
-import { groupCounts, groupsOf, loadThemes, members, searchThemes, sortedBy, type StockFilter, type ThemeGroup, type Themes, type ThemeStock } from "../../data/themes";
+import { basketFormula, groupCounts, groupsOf, loadThemes, members, searchThemes, sortedBy, type StockFilter, type ThemeGroup, type Themes, type ThemeStock } from "../../data/themes";
 import { translateWith } from "../../i18n/translator";
 import { DEFAULT_WIDTHS, MIN_WIDTHS, setThemesPrefs, themesPrefs, type PaneWidths, type SortKey } from "./themes-prefs";
 import { inlineSign } from "../../components/reading-direction";
@@ -28,6 +28,7 @@ import { MicroList } from "./MicroList";
 import { CompanyTable, type CompanyRow } from "./CompanyTable";
 import { CompanyDetail } from "./CompanyDetail";
 import "../../styles/themes.css";
+import { trackScreenAction } from "../../data/screen-telemetry";
 
 export type ThemesScreenProps = ScreenHost & { tabId: string; state: ThemesState; onChange: (next: ThemesState) => void };
 
@@ -127,7 +128,12 @@ function ThemesBrowser(props: { host: ThemesScreenProps; themes: Themes }) {
   );
   const rows = createMemo(() => sortedBy(listed(), sortValue(themesPrefs().sort.key, quoteOf), themesPrefs().sort.dir));
 
-  const change = (patch: Partial<ThemesState>) => props.host.onChange({ ...state(), ...patch });
+  const change = (patch: Partial<ThemesState>) => {
+    if (patch.ticker) trackScreenAction("themes", "company_opened");
+    const g = patch.group ? props.themes.groups.get(patch.group) : undefined;
+    if (g) trackScreenAction("themes", "group_opened", { kind: g.kind });
+    props.host.onChange({ ...state(), ...patch });
+  };
   const collapsed = createMemo(() => new Set(state().collapsed ?? []));
   const fold = (id: string) => {
     const next = new Set(collapsed());
@@ -202,10 +208,18 @@ function ThemesBrowser(props: { host: ThemesScreenProps; themes: Themes }) {
     );
   };
   const openChart = (ticker: string) => {
+    trackScreenAction("themes", "chart_opened");
     void toFullSymbol(ticker).then(
       (symbol) => props.host.onOpenChart(symbol),
       () => props.host.onOpenChart(ticker),
     );
+  };
+  /** A group's basket on the chart, made of the companies its list shows (the filters apply). */
+  const openBasket = (g: ThemeGroup) => {
+    const formula = basketFormula(props.themes, g, filter());
+    if (!formula) return;
+    trackScreenAction("themes", "basket_opened", { kind: g.kind });
+    void toFullSymbol(formula).then(props.host.onOpenChart, () => {});
   };
   const typed = (text: string): number | null => {
     const n = parseFloat(text.replace(",", "."));
@@ -233,7 +247,10 @@ function ThemesBrowser(props: { host: ThemesScreenProps; themes: Themes }) {
             { id: "heatmap", label: "Heatmap" },
           ]}
           value={heatmap() ? "heatmap" : "list"}
-          onChange={(id) => change({ display: id === "heatmap" ? "heatmap" : undefined })}
+          onChange={(id) => {
+            trackScreenAction("themes", "display", { display: id });
+            change({ display: id === "heatmap" ? "heatmap" : undefined });
+          }}
         />
         <label class="themes-search">
           <Icon name="scr-search" size={18} />
@@ -316,6 +333,7 @@ function ThemesBrowser(props: { host: ThemesScreenProps; themes: Themes }) {
           collapsed={collapsed()}
           onPick={pickGroup}
           onFold={fold}
+          onOpenBasket={openBasket}
         />
         <Resizer pane="groups" />
         <Show
@@ -334,7 +352,7 @@ function ThemesBrowser(props: { host: ThemesScreenProps; themes: Themes }) {
             />
           }
         >
-          <MicroList themes={props.themes} group={group()} counts={counts()} marked={marked()} onPick={pickGroup} />
+          <MicroList themes={props.themes} group={group()} counts={counts()} marked={marked()} onPick={pickGroup} onOpenBasket={openBasket} />
           <Resizer pane="micros" />
           <CompanyTable
             themes={props.themes}

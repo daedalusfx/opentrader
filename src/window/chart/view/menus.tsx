@@ -36,13 +36,13 @@ import { ALERTS_AVAILABLE } from "../../../data/alerts-available";
 import { requestShare } from "../../../data/community/share";
 import { type ChartCx } from "./context";
 import { emitAppEvent } from "../../../data/app-events";
-import { replayEnabled } from "../../../data/replay";
 import { tradingUi } from "../../../data/trading/trading-ui";
+import { tradeOrConnect } from "../../trading/connect-broker";
 import { sourceCodeMenuRows } from "./source-code-rows";
 import type { ScaleTarget } from "./scales";
 import { formatted, translatePlural, translateWith } from "../../../i18n/translator";
 import { localNumber } from "../../../i18n/format";
-import { tickerOf } from "../../../data/symbol-name";
+import { shownTicker } from "../../../data/symbol-name";
 
 // Context for the right-click menu's dynamic pieces (price/symbol/counts).
 type ChartMenuCtx = {
@@ -51,6 +51,8 @@ type ChartMenuCtx = {
   /** Right click in a study pane: the study title (the alert is on it, the
    *  trading rows are the price pane's only). */
   study?: string | null;
+  /** The price right-clicked is above the last price: Sell limit / Buy stop rows instead of Buy limit / Sell stop. */
+  aboveLast?: boolean;
   /** The alert row's label when it is the study's (studyAlertRow rules). */
   alertLabel?: string;
   /** A tick chart: no alert row (the reference app, #376). */
@@ -62,7 +64,7 @@ type ChartMenuCtx = {
   canPaste: boolean;
   /** "Move chart" (a chart of a multi-chart layout). */
   canMoveChart: boolean;
-  /** "Apply these indicators to entire layout" (a multi-chart layout). */
+  /** "Use these indicators on every chart of the layout" (a multi-chart layout). */
   canApplyToLayout: boolean;
 };
 type ChartMenuActions = {
@@ -99,7 +101,12 @@ function buildChartContextMenu(ctx: ChartMenuCtx, a: ChartMenuActions): CtxNode[
     ...(ctx.noAlerts ? [] : [
       { kind: "item", id: "alert", label: ctx.alertLabel ?? translateWith("Add alert on {0} at {1}…", ctx.study ?? sym, p), shortcut: "Alt + A", icon: CtxIcons.alert, onSelect: a.addAlert } as CtxNode,
     ]),
-    ...(ctx.study ? [] : [
+    // Above the last price the limit order is a sale (first, with its hotkey) and the buy a stop; else the reverse.
+    ...(ctx.study ? [] : ctx.aboveLast ? [
+      { kind: "item", id: "sell", label: translateWith("Sell 1 {0} @ {1} limit", sym, p), shortcut: "Alt + Shift + S", icon: CtxIcons.sell, onSelect: a.sell },
+      { kind: "item", id: "buy", label: translateWith("Buy 1 {0} @ {1} stop", sym, p), icon: CtxIcons.buy, onSelect: a.buy },
+      { kind: "item", id: "order", label: translateWith("Add order on {0} at {1}…", sym, p), shortcut: "Shift + T", icon: CtxIcons.order, onSelect: a.addOrder },
+    ] as CtxNode[] : [
       { kind: "item", id: "buy", label: translateWith("Buy 1 {0} @ {1} limit", sym, p), shortcut: "Alt + Shift + B", icon: CtxIcons.buy, onSelect: a.buy },
       { kind: "item", id: "sell", label: translateWith("Sell 1 {0} @ {1} stop", sym, p), icon: CtxIcons.sell, onSelect: a.sell },
       { kind: "item", id: "order", label: translateWith("Add order on {0} at {1}…", sym, p), shortcut: "Shift + T", icon: CtxIcons.order, onSelect: a.addOrder },
@@ -113,7 +120,7 @@ function buildChartContextMenu(ctx: ChartMenuCtx, a: ChartMenuActions): CtxNode[
       ] },
       { kind: "separator" },
     ] as CtxNode[] : []),
-    { kind: "item", id: "lock-cursor", label: "Lock vertical cursor line by time", checked: ctx.cursorLockByTime, onSelect: a.toggleCursorLock },
+    { kind: "item", id: "lock-cursor", label: "Pin the vertical cursor line to a time", checked: ctx.cursorLockByTime, onSelect: a.toggleCursorLock },
     { kind: "separator" },
     { kind: "item", id: "table-view", label: "Table view", onSelect: a.tableView },
     { kind: "item", id: "object-tree", label: "Object tree", onSelect: a.objectTree },
@@ -138,7 +145,7 @@ function buildChartContextMenu(ctx: ChartMenuCtx, a: ChartMenuActions): CtxNode[
     },
   ];
   if (ctx.canApplyToLayout) {
-    nodes.push({ kind: "separator" }, { kind: "item", id: "apply-to-layout", label: "Apply these indicators to entire layout", onSelect: a.applyToLayout });
+    nodes.push({ kind: "separator" }, { kind: "item", id: "apply-to-layout", label: "Use these indicators on every chart of the layout", onSelect: a.applyToLayout });
   }
   const removeRows: CtxNode[] = [];
   if (ctx.drawingCount > 0) removeRows.push({ kind: "item", id: "remove-drawings", label: translatePlural(ctx.drawingCount, { one: "Remove {0} drawing", other: "Remove {0} drawings" }, ctx.drawingCount), onSelect: a.removeDrawings });
@@ -244,13 +251,13 @@ export function createMenus(cx: ChartCx): MenusApi {
           checked: t.prevCloseLabel, onSelect: () => patch({ prevCloseLabel: !t.prevCloseLabel }) },
         { kind: "item", id: "lbl-prepost", label: "Pre/post/night market price label",
           checked: t.prePostLabel, onSelect: () => patch({ prePostLabel: !t.prePostLabel }) },
-        { kind: "item", id: "lbl-hilo", label: "High and low price labels",
+        { kind: "item", id: "lbl-hilo", label: "Labels of the high and low prices",
           checked: t.highLowLabels, onSelect: () => patch({ highLowLabels: !t.highLowLabels }) },
         { kind: "item", id: "lbl-bidask", label: "Bid and ask labels",
           checked: t.bidAskLabels, onSelect: () => patch({ bidAskLabels: !t.bidAskLabels }) },
-        { kind: "item", id: "lbl-ind-name", label: "Indicators and financials name labels",
+        { kind: "item", id: "lbl-ind-name", label: "Name labels of indicators and financials",
           checked: t.indNameLabel, onSelect: () => patch({ indNameLabel: !t.indNameLabel }) },
-        { kind: "item", id: "lbl-ind", label: "Indicators and financials value labels",
+        { kind: "item", id: "lbl-ind", label: "Value labels of indicators and financials",
           checked: t.indLastValue, onSelect: () => patch({ indLastValue: !t.indLastValue }) },
         { kind: "item", id: "lbl-countdown", label: "Countdown to bar close",
           checked: t.countdownVisible, onSelect: () => patch({ countdown: !t.countdownVisible }) },
@@ -262,7 +269,7 @@ export function createMenus(cx: ChartCx): MenusApi {
           checked: t.prevCloseLine, onSelect: () => patch({ prevCloseLine: !t.prevCloseLine }) },
         { kind: "item", id: "line-prepost", label: "Pre/post/night market price line",
           checked: t.prePostLine, onSelect: () => patch({ prePostLine: !t.prePostLine }) },
-        { kind: "item", id: "line-hilo", label: "High and low price lines",
+        { kind: "item", id: "line-hilo", label: "Lines at the high and low prices",
           checked: t.highLowLines, onSelect: () => patch({ highLowLines: !t.highLowLines }) },
         { kind: "item", id: "line-bidask", label: "Bid and ask lines",
           checked: t.bidAskLines, onSelect: () => patch({ bidAskLines: !t.bidAskLines }) },
@@ -346,7 +353,7 @@ export function createMenus(cx: ChartCx): MenusApi {
     const last = cx.latestBar()?.close ?? null;
     const p = last == null ? "—" : menuPrice(last);
     const hidden = !!props.seriesHidden;
-    const row = { ticker: full, short: tickerOf(full), last: "—", changePercent: "0.00%", prePostChange: "0.00%", flag: null };
+    const row = { ticker: full, short: shownTicker(full), last: "—", changePercent: "0.00%", prePostChange: "0.00%", flag: null };
     // Watchlist submenu: the active list first (Alt + W),
     // then the other lists by name; a row adds or removes the symbol and the
     // menu stays open; separator; "Create new list…".
@@ -735,12 +742,10 @@ export function createMenus(cx: ChartCx): MenusApi {
     const studyPane = paneIdx !== mainIdx ? cx.drawingPanes().find((p) => p.key && yRel >= p.top && yRel < p.top + p.height) : undefined;
     const studyId = studyPane?.key ?? null;
     const studyTitle = studyId ? cx.controller?.getLegend().find((r) => r.id === studyId)?.title ?? null : null;
-    const openTicket = (side: "buy" | "sell" | undefined) => {
-      if (!replayEnabled()) return;
-      const bars = cx.raw;
-      const last = bars.length ? bars[bars.length - 1].close : null;
-      tradingUi.openOrderTicket({ side, price: rawPrice ?? undefined, last });
-    };
+    const bars = cx.raw;
+    const last = bars.length ? bars[bars.length - 1].close : null;
+    const openTicket = (side: "buy" | "sell" | undefined) =>
+      tradeOrConnect(() => tradingUi.openOrderTicket({ side, price: rawPrice ?? undefined, last }));
     const rawPrice = (studyPane ? studyPane.coords.yToPrice(yRel - studyPane.top) : coords()?.yToPrice(yRel - mainTop)) ?? null;
     const a = Math.abs(rawPrice ?? 0);
     const decimals = a >= 1 ? 2 : a >= 0.01 ? 4 : 6;
@@ -754,6 +759,7 @@ export function createMenus(cx: ChartCx): MenusApi {
         // Shown in the interface language's marks; copied in English.
         price: localNumber(priceStr),
         study: studyTitle,
+        aboveLast: rawPrice != null && last != null && rawPrice > last,
         alertLabel: studyId && rawPrice != null ? studyAlertRow(studyId, rawPrice)?.label : undefined,
         noAlerts: noAlerts(),
         drawingCount: ds.length,
@@ -769,8 +775,8 @@ export function createMenus(cx: ChartCx): MenusApi {
         paste: pasteClipboard,
         addAlert: () =>
           emitAppEvent("chart-open-alert-dialog", { symbol: props.symbol ?? "", price: rawPrice ?? undefined, indicatorId: studyId ?? undefined }),
-        // Buy / Sell / Add order: the order ticket at this price while Bar
-        // Replay is on (paper trading); no broker otherwise.
+        // Buy / Sell / Add order: the order ticket at this price (Bar Replay or a broker connected), else the broker
+        // selection.
         buy: () => openTicket("buy"),
         sell: () => openTicket("sell"),
         addOrder: () => openTicket(undefined),

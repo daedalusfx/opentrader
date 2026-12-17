@@ -12,17 +12,18 @@
 import type { ChartTypeId } from "../window/chart/chart-types";
 import { TIMEZONES } from "./timezones";
 
-export type SettingsTabIcon = { viewBox: string; fill: string; inner: string };
+/** The name of the tab's icon (src/assets/icons). */
+export type SettingsTabIcon = string;
 export type SettingsTab = { id: string; label: string; icon: SettingsTabIcon };
 
 export const SETTINGS_TABS: SettingsTab[] = [
-  { id: "symbol", label: "Symbol", icon: { viewBox: "0 0 28 28", fill: "currentColor", inner: "<path fill=\"currentColor\" d=\"M12 7h-.75V4h-1.5v3H9a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h.75v3h1.5v-3H12a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1ZM9.5 19.5v-11h2v11h-2Zm8-3v-5h2v5h-2Zm.24-6.5H17a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h.75v3h1.5v-3H20a1 1 0 0 0 1-1v-6a1 1 0 0 0-1-1h-.76V7h-1.5v3Z\"></path>" } },
-  { id: "legend", label: "Status line", icon: { viewBox: "0 0 28 28", fill: "currentColor", inner: "<path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"M7 7h14a1 1 0 1 1 0 2H7a1 1 0 0 1 0-2ZM5 8c0-1.1.9-2 2-2h14a2 2 0 1 1 0 4H7a2 2 0 0 1-2-2Zm13 5H6v1h12v-1Zm0 4H6v1h12v-1ZM6 21h12v1H6v-1Z\"></path>" } },
-  { id: "scales", label: "Scales and lines", icon: { viewBox: "0 0 28 28", fill: "none", inner: "<path stroke=\"currentColor\" d=\"M10.5 20.5a2 2 0 1 1-2-2m2 2a2 2 0 0 0-2-2m2 2h14m-16-2v-14m16 16L21 17m3.5 3.5L21 24M8.5 4.5L12 8M8.5 4.5L5 8\"></path>" } },
-  { id: "canvas", label: "Canvas", icon: { viewBox: "0 0 28 28", fill: "none", inner: "<path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"M18.965 5a2.5 2.5 0 0 1 1.666.73l1.637 1.637c.489.49.733 1.132.732 1.773a2.5 2.5 0 0 1-.73 1.762l-.789.789L10.171 23H4.998v-5.17l.147-.146 1.116-1.117L16.309 6.519l.785-.787A2.5 2.5 0 0 1 18.964 5M5.998 18.243v3.758h3.759l.615-.616-3.758-3.759zm1.323-1.324 3.76 3.759 9.339-9.34-3.758-3.759zM19.924 6.438a1.5 1.5 0 0 0-2.122 0l-.434.433 3.759 3.758.434-.434a1.5 1.5 0 0 0 0-2.12z\"></path>" } },
-  { id: "trading", label: "Trading", icon: { viewBox: "0 0 28 28", fill: "none", inner: "<path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"M17.138 18.207a2.098 2.098 0 0 1-2.461 3.4l-4.68-3.359-4.673 3.357a2.097 2.097 0 0 1-2.463-3.398L9.997 13zm-13.687.808a1.097 1.097 0 0 0-.222 1.555 1.1 1.1 0 0 0 1.512.223l5.256-3.775 5.263 3.776a1.1 1.1 0 0 0 1.289-1.78l-6.552-4.777zM22.677 6.394a2.098 2.098 0 0 1 2.46 3.4L17.998 15l-7.136-5.207a2.097 2.097 0 0 1 2.463-3.397l4.673 3.356zm2.095 1.035a1.1 1.1 0 0 0-1.512-.223l-5.263 3.776-5.256-3.775a1.1 1.1 0 0 0-1.512.223 1.097 1.097 0 0 0 .222 1.555l6.546 4.778 6.552-4.778c.499-.364.6-1.067.223-1.556\"></path>" } },
-  { id: "alerts", label: "Alerts", icon: { viewBox: "0 0 28 28", fill: "currentColor", inner: "<path fill=\"currentColor\" d=\"M20.1 4 25 9.32l-.73.68-4.9-5.32.73-.68ZM7.9 4 3 9.32l.73.68 4.91-5.32L7.91 4ZM14 15v-5h1v6h-4v-1h3Z\"></path><path fill=\"currentColor\" d=\"M5 15a9 9 0 1 1 18 0 9 9 0 0 1-18 0Zm9-8a8 8 0 1 0 0 16 8 8 0 0 0 0-16Z\"></path>" } },
-  { id: "events", label: "Events", icon: { viewBox: "0 0 28 28", fill: "none", inner: "<path fill=\"currentColor\" d=\"M10 6h8V4h1v2h1.5A2.5 2.5 0 0 1 23 8.5v11a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 5 19.5v-11A2.5 2.5 0 0 1 7.5 6H9V4h1zM6 19.5A1.5 1.5 0 0 0 7.5 21h13a1.5 1.5 0 0 0 1.5-1.5V11H6zM7.5 7A1.5 1.5 0 0 0 6 8.5V10h16V8.5A1.5 1.5 0 0 0 20.5 7H19v1h-1V7h-8v1H9V7z\"></path>" } },
+  { id: "symbol", label: "Symbol", icon: "header-candles" },
+  { id: "legend", label: "Status line", icon: "ui-settings-tab-legend-28" },
+  { id: "scales", label: "Scales and lines", icon: "ui-settings-tab-scales-28" },
+  { id: "canvas", label: "Canvas", icon: "ui-settings-tab-canvas-28" },
+  { id: "trading", label: "Trading", icon: "ui-settings-tab-trading-28" },
+  { id: "alerts", label: "Alerts", icon: "ui-settings-tab-alerts-28" },
+  { id: "events", label: "Events", icon: "ui-settings-tab-events-28" },
 ];
 
 export const DEFAULT_SETTINGS_TAB = 'symbol';
@@ -478,10 +479,10 @@ export const TAB_FORMS: Record<string, FormItem[]> = {
     row({ label: 'High and low', controls: [{ c: 'multicheck', options: ['Value', 'Line'], on: ['Value'] }, { c: 'color', color: '', width: 1, noOpacity: true }] }),
     row({ label: 'Bid and ask', controls: [{ c: 'multicheck', options: ['Value', 'Line'], on: ['Value', 'Line'] }, { c: 'color', color: '#2962FF' }, { c: 'color', color: '#F7525F' }] }),
     section('Time Scale'),
-    row({ cb: true, checked: true, label: 'Day of week on labels' }),
+    row({ cb: true, checked: true, label: 'Weekday on date labels' }),
     row({ label: 'Date format', controls: [{ c: 'select', value: "Mon 29 Sep '97", options: DATE_FORMAT, data: true }] }),
     row({ label: 'Time hours format', controls: [{ c: 'select', value: '24-hours', options: ['24-hours', '12-hours'] }] }),
-    row({ cb: true, checked: false, label: 'Save chart left edge position when changing interval' }),
+    row({ cb: true, checked: false, label: 'Keep the left edge of the chart when the interval changes' }),
   ],
 
   // ── Canvas ───────────────────────────────────────────────────────────────
@@ -525,7 +526,7 @@ export const TAB_FORMS: Record<string, FormItem[]> = {
     section('Appearance'),
     row({ cb: true, checked: true, label: 'Positions and orders', info: true, card: { art: 'positions', title: 'Your orders, where the price is', text: 'Your open position and working orders sit on the chart at their prices. Drag one to move it.' } }),
     row({ cb: true, checked: true, label: 'Reverse position button', indent: true, child: true, parent: 'Positions and orders', desc: 'Adds the reverse button next to the open position on the chart' }),
-    row({ cb: true, checked: true, label: 'Project order for market orders', desc: 'Shows a project order on the chart before sending a market order' }),
+    row({ cb: true, checked: true, label: 'Draft order for market orders', desc: 'Shows the order as a draft on the chart before a market order is sent' }),
     row({ cb: true, checked: true, label: 'Profit and loss value', info: true }),
     row({ cb: true, checked: true, label: 'Positions', indent: true, child: true, parent: 'Profit and loss value', controls: [{ c: 'select', value: 'Money', options: PL_DISPLAY_OPTIONS }] }),
     row({ cb: true, checked: true, label: 'Brackets', indent: true, child: true, parent: 'Profit and loss value', controls: [{ c: 'select', value: 'Money', options: PL_DISPLAY_OPTIONS }] }),

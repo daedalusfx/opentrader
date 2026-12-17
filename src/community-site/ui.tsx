@@ -8,8 +8,11 @@ import { ANNOUNCEMENTS, BACKTESTS, GENERAL, SUGGESTIONS, imageUrl, type Post, ty
 import { STATUS_LABEL, TYPE_LABEL } from "../data/community/format";
 import { longIntervalLabel, shortIntervalLabel } from "../window/chart/interval-favorites";
 import { go } from "./router";
+import { postHref } from "../community-shared/post-path";
+import { IconSvg } from "../components/Icon";
 
 export * from "../data/community/format";
+export { postHref };
 
 export function TypeTag(props: { type: PostType }) {
   return <span class={`cs-type is-${props.type}`}>{TYPE_LABEL[props.type]}</span>;
@@ -106,7 +109,7 @@ export const tfLong = (interval: string) => longIntervalLabel(interval);
 export function Snapshot(props: { post: Post; caption?: boolean }) {
   return (
     <Show when={props.post.image_url}>
-      <a class="cs-snap" href={`/p/${props.post.id}`} onClick={go(`/p/${props.post.id}`)}>
+      <a class="cs-snap" href={postHref(props.post)} onClick={go(postHref(props.post))}>
         <img src={imageUrl(props.post.image_url!)} alt={props.post.chart ? `Chart shared with "${props.post.title}"` : props.post.title} loading="lazy" />
       </a>
       {/* A shared chart's picture says what it shows; a picture alone (a post of the project's) has no caption. */}
@@ -124,9 +127,6 @@ export function signInPath(): string {
   return `/signin?next=${encodeURIComponent(location.pathname + location.search)}`;
 }
 
-export const SEARCH_ICON = (size = 16, stroke = 2) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width={stroke} stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <circle cx="11" cy="11" r="8" />
-    <path d="m21 21-4.3-4.3" />
-  </svg>
+export const SEARCH_ICON = (size = 16) => (
+  <IconSvg name="ui-search-24" style={`width:${size}px;height:${size}px`} />
 );

@@ -9,17 +9,35 @@ import { Icon } from "../../../components/Icon";
 import { IconButton } from "../../../components/IconButton";
 import { showConfirm } from "../../../components/Dialogs";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { COMMUNITY_URL, api, imageUrl, type Comment, type Reason, type SharedChart } from "../../../data/community/api";
+import { COMMUNITY_URL, api, imageUrl, type Comment, type Post, type Reason, type SharedChart } from "../../../data/community/api";
 import { chartBridge } from "../../../data/community/chart-share";
 import { shortIntervalLabel } from "../../chart/interval-favorites";
-import { Age, Author, AuthorRecord, BanForm, BotBadge, ErrorBanner, ExternalLink, IdeaLevels, MarkdownBody, PostState, ReasonForm, ReportForm, Thumb, TypeBadges, errorText } from "../../../community-shared/parts";
+import { Age, Author, AuthorRecord, BanForm, BotBadge, ErrorBanner, ExternalLink, IdeaLevels, MarkdownBody, PostState, ReasonForm, ReportForm, Thumb, TypeBadges, copyCodeTool, errorText, growToText, type CodeTool } from "../../../community-shared/parts";
+import { openPostScript, scriptTitle } from "../../../data/community/post-scripts";
 import { KINDS, KIND_LABEL, createPostThread, type FormKind } from "../../../community-shared/post-thread";
-import { translatePlural, translateWith } from "../../../i18n/translator";
+import { postPath } from "../../../community-shared/post-path";
+import { translate, translatePlural, translateWith } from "../../../i18n/translator";
 
 const THUMBS: Reason[] = ["up", "down"];
 
 /** Deeper replies are drawn at this depth (the panel is narrow). */
 const MAX_INDENT = 6;
+
+/** A code block of the post: an indicator or strategy opens in the script editor, tied to the post; any code is
+ *  copied. */
+function postCodeTools(p: Post, code: string, index: number): CodeTool[] {
+  const tools = [copyCodeTool(code)];
+  if (scriptTitle(code) !== null && !p.deleted && !p.removed) {
+    tools.unshift({
+      label: translate("Open in editor"),
+      title: p.own
+        ? translate("Opens your script in the script editor, where its menu updates this post with your new code")
+        : translate("Opens a copy in the script editor: when the author updates the code here, the editor offers it"),
+      run: () => openPostScript(p, index),
+    });
+  }
+  return tools;
+}
 
 type Props = {
   postId: string;
@@ -30,6 +48,8 @@ type Props = {
   onNeedSignIn: () => void;
   /** The post was deleted or rated: the list refreshes. */
   onChanged: () => void;
+  /** Its author edits it: in the whole panel (PostEditor), a reply in place. */
+  onEdit: (post: Post) => void;
 };
 
 /** The author asks the moderators to look again at a removal. */
@@ -143,7 +163,7 @@ export function PostView(props: Props) {
 
   const Editor = (p: { placeholder: string; action: string; onSubmit: () => void }) => (
     <div class="cm-form" onClick={(e) => e.stopPropagation()}>
-      <textarea class="cm-textarea" placeholder={p.placeholder} value={draft()} onInput={(e) => setDraft(e.currentTarget.value)} ref={(el) => setTimeout(() => el.focus())} />
+      <textarea class="cm-textarea" placeholder={p.placeholder} value={draft()} onInput={(e) => { setDraft(e.currentTarget.value); growToText(e.currentTarget); }} ref={(el) => setTimeout(() => { growToText(el); el.focus(); })} />
       <div class="cm-form-actions">
         <button type="button" class="cm-btn" onClick={() => setOpen(null)}>Cancel</button>
         <button type="button" class="cm-btn is-primary" disabled={busy() || !draft().trim()} onClick={() => p.onSubmit()}>{p.action}</button>
@@ -181,7 +201,7 @@ export function PostView(props: Props) {
               <AppealForm type="comment" id={c().id} onDone={() => setOpen(null)} />
             </Show>
           </Show>
-          <Show when={c().deleted} fallback={<Show when={c().body}><MarkdownBody text={c().body} /></Show>}>
+          <Show when={c().deleted} fallback={<Show when={c().body}><MarkdownBody text={c().body} codeTools={(code) => [copyCodeTool(code)]} /></Show>}>
             <div class="cm-muted cm-gone">[deleted]</div>
           </Show>
           <Show when={c().image_url}>
@@ -269,9 +289,9 @@ export function PostView(props: Props) {
                   <Show when={p().deleted}><div class="cm-muted cm-gone">This post was deleted by its author.</div></Show>
                   <Show when={p().idea}><IdeaLevels idea={p().idea!} /></Show>
                   <Show when={!p().idea}><div class="cm-meta"><PostState post={p()} /></div></Show>
-                  <Show when={p().body}><MarkdownBody text={p().body} class="cm-post-body" /></Show>
+                  <Show when={p().body}><MarkdownBody text={p().body} class="cm-post-body" codeTools={(code, i) => postCodeTools(p(), code, i)} /></Show>
                   <Show when={p().backtest}>
-                    <div class="cm-muted cm-origin"><ExternalLink href={`${COMMUNITY_URL}/p/${p().id}`}>Every stock, trade and chart on the website</ExternalLink></div>
+                    <div class="cm-muted cm-origin"><ExternalLink href={`${COMMUNITY_URL}${postPath({ id: p().id, title: p().title, community: p().community.id })}`}>Every stock, trade and chart on the website</ExternalLink></div>
                   </Show>
                   <Show when={p().image_url || p().chart}>
                     <SharedChartBlock imagePath={p().image_url} chart={p().chart} auto={props.openChart} />
@@ -297,7 +317,7 @@ export function PostView(props: Props) {
                   <div class="cm-actions">
                     <span class="cm-comment-count"><Icon name="community-comment" size={18} />{p().comment_count}</span>
                     <Show when={p().own && !p().deleted && !p().removed}>
-                      <button type="button" class="cm-action" onClick={() => { toggle("post", "edit"); setDraft(p().body); }}>Edit</button>
+                      <button type="button" class="cm-action" onClick={() => { setOpen(null); props.onEdit(p()); }}>Edit</button>
                       <button type="button" class="cm-action" onClick={() => remove("post")}>Delete</button>
                     </Show>
                     <Show when={!p().own && !p().deleted}>
@@ -315,7 +335,6 @@ export function PostView(props: Props) {
                       </Show>
                     </Show>
                   </div>
-                  <Show when={isPost("edit")}><Editor placeholder="Text" action="Save" onSubmit={() => saveEdit("post")} /></Show>
                   <Show when={isPost("report")}><ReportForm type="post" id={p().id} onDone={() => setOpen(null)} /></Show>
                   <Show when={isPost("remove")}>
                     <ReasonForm title="Remove this post" action="Remove" danger onCancel={() => setOpen(null)} onSubmit={(r) => moderate("remove", "post", p().id, r)} />

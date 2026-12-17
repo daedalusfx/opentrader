@@ -22,7 +22,7 @@ import * as indicatorHelpers from "lightweight-charts-indicators/helpers";
 import type { OakCompiledMeta, OakRequest, OakResponse, OakScriptError } from "./engine-types";
 import { isConventionStyle, readsVisibleRange, SCRIPT_LINE_OFFSET, wrapScriptStyle } from "./script-transform";
 import { StrategyRuntimeError } from "../../backtester/broker";
-import { BrokerEngine, brokerProperties, chartWithSymbols, DECLARATION_CHART } from "../../backtester/oakscript";
+import { BrokerEngine, brokerProperties, chartWithSymbols, DECLARATION_CHART, drawnResult } from "../../backtester/oakscript";
 import { DEFAULT_SYMBOL } from "../../backtester/types";
 import { KeptRuns, type KeptStrategy } from "../../backtester/live-runs";
 import { runScriptRequest } from "../../backtester/script-request";
@@ -103,6 +103,15 @@ oakScript.setLogLineResolver((stack) => {
 });
 
 const compiled = new Map<string, Compiled>();
+/** The margins a declaration gives (`scale_margins`, fractions of the pane), else undefined. */
+function declaredMargins(m: unknown): OakCompiledMeta["scaleMargins"] {
+  if (!m || typeof m !== "object") return undefined;
+  const side = (v: unknown) => (typeof v === "number" && v >= 0 && v < 1 ? v : undefined);
+  const top = side((m as { top?: unknown }).top);
+  const bottom = side((m as { bottom?: unknown }).bottom);
+  return top === undefined && bottom === undefined ? undefined : { top, bottom };
+}
+
 /** The runs of the studies and strategies on the charts, by script and run key (see live-runs.ts). */
 const liveScripts = new KeptRuns<LiveScript>();
 const liveStrategies = new KeptRuns<KeptStrategy | null>();
@@ -138,6 +147,7 @@ function metaOf(mod: UserModule, source: string): OakCompiledMeta {
     hasAlertFunction: mod.hasAlertFunction === true || undefined,
     usesVisibleRange: (typeof mod.usesVisibleRange === "boolean" ? mod.usesVisibleRange : readsVisibleRange(source)) || undefined,
     scale: declaredScale(md.scale),
+    scaleMargins: declaredMargins(md.scaleMargins),
   };
 }
 
@@ -182,6 +192,7 @@ function scriptMetaOf(run: oakScript.ScriptRunResult, source: string): OakCompil
     hasAlertFunction: run.hasAlertFunction || callsAlert(source) ? true : undefined,
     usesVisibleRange: run.usesVisibleRange || readsVisibleRange(source) || undefined,
     scale: declaredScale(run.metadata.scale),
+    scaleMargins: declaredMargins(run.metadata.scaleMargins),
   };
 }
 
@@ -276,8 +287,7 @@ function handleRun(req: Extract<OakRequest, { type: "run" }>): OakResponse {
       }
       if (entry.kind === "script") {
         const run = oakScript.executeScript(entry.run, req.bars as never[], req.inputs ?? {}, chartWithSymbols(req.chart, req.symbols));
-        // The kinds of drawings this run created: the drawing rows of the Style settings.
-        return { id: req.id, type: "run", ok: true, result: run.drawingKinds.length ? { ...run.result, drawingKinds: run.drawingKinds } : run.result };
+        return { id: req.id, type: "run", ok: true, result: drawnResult(run) };
       }
       const result = entry.mod.calculate!(req.bars, req.inputs ?? {}, chartWithSymbols(req.chart, req.symbols));
       return { id: req.id, type: "run", ok: true, result };

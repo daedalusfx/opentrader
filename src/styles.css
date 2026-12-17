@@ -51,6 +51,7 @@
 @import "./styles/event-card.css";
 @import "./styles/dialogs.css";
 @import "./styles/indicators-dialog.css";
+@import "./styles/select.css";
 @import "./styles/chart-properties.css";
 @import "./styles/chart-context-menu.css";
 @import "./styles/chart-loading.css";
@@ -71,6 +72,7 @@
 @import "./styles/trading-lines.css";
 @import "./styles/community.css";
 @import "./styles/embed.css";
+@import "./styles/closed-badge.css";
 @import "./styles/rtl.css";
 
 :root {
@@ -129,7 +131,7 @@ body,
   height: 34px;
   box-sizing: border-box;
   background: transparent;
-  border: 1px solid var(--color-border-hover);
+  border: 1px solid var(--ot-line-hover);
   border-radius: 6px;
   color: inherit;
   font-size: 14px;
@@ -148,12 +150,12 @@ body,
  * border kept, value text #575757, colour at 50 %; a fixed title (Gann
  * square ratios) stays bright. */
 .drawing-settings-level-row.off .drawing-settings-level-coeff:not(.is-fixed) {
-  background-color: var(--color-bg-primary-hover);
-  color: var(--color-text-disabled);
+  background-color: var(--ot-surface-hover);
+  color: var(--ot-text-off);
 }
 .drawing-settings-level-row.off .drawing-settings-color-swatch,
 .drawing-settings-level-row.off .dlg-color-thickness-btn {
-  background-color: var(--color-bg-primary-hover);
+  background-color: var(--ot-surface-hover);
 }
 .drawing-settings-level-row.off .drawing-settings-color-swatch-fill,
 .drawing-settings-level-row.off .dlg-color-thickness-btn > * {

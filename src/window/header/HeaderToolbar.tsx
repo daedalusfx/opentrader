@@ -16,6 +16,7 @@
 import { createSignal, For, Show } from "solid-js";
 import { Icon } from "../../components/Icon";
 import { Tooltip } from "../../components/Tooltip";
+import { ClosedBadge } from "../../components/ClosedBadge";
 import { ScrollStrip } from "../../components/ScrollStrip";
 import { avatarHue, ProfileMenu } from "./ProfileMenu";
 import { SECTIONS, SLUG_TO_INTERVAL, type Item, type Section } from "../../data/header-toolbar";
@@ -33,6 +34,8 @@ import { favoriteLayouts } from "../../data/layout-store";
 type Props = {
   /** Active tab title fragment shown in the Symbol widget (e.g. "INTC"). */
   symbol?: string;
+  /** The chart shows a closed listing of the symbol: its last session (`YYYY-MM-DD`), shown with the closed sign. */
+  closedSymbol?: string;
   /** Active interval id (e.g. "60" for 1 hour). Drives which
    *  shortcut button in the 10s..1W strip is highlighted. */
   interval?: string;
@@ -103,9 +106,17 @@ type Props = {
 /** The toolbar of an embedded chart: symbol search (when the site allows a
  *  symbol change), compare, intervals, chart type, indicators, snapshot (unless
  *  hidden) and the popup button (when on). A chart of a screen tab takes it too. */
-export type EmbedToolbar = { symbolSearch: boolean; snapshot: boolean; onPopup?: () => void; /** Compare (default on). */ compare?: boolean };
+export type EmbedToolbar = {
+  symbolSearch: boolean;
+  snapshot: boolean;
+  onPopup?: () => void;
+  /** Compare (default on). */
+  compare?: boolean;
+  /** The layout setup button (default off: a Scalping Desk chart window has it). */
+  layout?: boolean;
+};
 
-const EMBED_ITEMS = new Set(["symbol-search", "compare-symbols", "chart-interval", "candles", "open-indicators-dialog", "take-a-snapshot"]);
+const EMBED_ITEMS = new Set(["symbol-search", "compare-symbols", "chart-interval", "candles", "open-indicators-dialog", "take-a-snapshot", "layout-setup"]);
 
 /** The sections an embedded chart shows, each with its embed buttons only. */
 function embedSections(e: EmbedToolbar): Section[] {
@@ -113,7 +124,8 @@ function embedSections(e: EmbedToolbar): Section[] {
     EMBED_ITEMS.has(id) &&
     (id !== "symbol-search" || e.symbolSearch) &&
     (id !== "take-a-snapshot" || e.snapshot) &&
-    (id !== "compare-symbols" || e.compare !== false);
+    (id !== "compare-symbols" || e.compare !== false) &&
+    (id !== "layout-setup" || !!e.layout);
   return SECTIONS.map((s) => ({ ...s, items: s.items.filter((i) => shown(i.id) || SLUG_TO_INTERVAL[i.id]) })).filter(
     (s) => s.items.length > 0,
   );
@@ -159,6 +171,7 @@ export function HeaderToolbar(props: Props) {
               onClick={() => props.onSymbolSearch?.()}
             >
               {display()}
+              <Show when={props.closedSymbol}>{(last) => <ClosedBadge last={last()} class="header-toolbar-closed" />}</Show>
             </button>
           </Tooltip>
         );
@@ -179,7 +192,7 @@ export function HeaderToolbar(props: Props) {
       const dirty = () => !!props.layoutDirty;
       const name = () => props.layoutName ?? item.text ?? "Unnamed";
       // The dirty tooltip carries the Ctrl+S hotkey; "All changes saved" has none.
-      const tip = () => (dirty() ? "Save all charts for all symbols and intervals on your layout" : "All changes saved");
+      const tip = () => (dirty() ? "Save every chart of your layout, with its symbols and intervals" : "All changes saved");
       return (
         <Tooltip text={tip()} hotkey={dirty() ? "Ctrl + S" : undefined} side="bottom">
           <button

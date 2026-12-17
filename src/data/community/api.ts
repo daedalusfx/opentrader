@@ -120,6 +120,8 @@ export const api = {
   me: () => request<Me>("GET", "/me"),
   updateMe: (fields: { name?: string; bio?: string }) => request<Me>("PATCH", "/me", fields),
   rename: (name: string) => request<Me>("PATCH", "/me", { name }),
+  /** An administrator's e-mail for each member's post and reply: the address, or null (off). */
+  setMailAlerts: (address: string | null) => request<{ mail_alerts: string | null }>("PUT", "/me/mail-alerts", { address }),
   deleteAccount: () => request<{ ok: true }>("DELETE", "/me"),
   logout: () => request<{ ok: true }>("POST", "/auth/logout"),
   setTickers: (tickers: string[]) => request<Me>("PUT", "/me/tickers", { tickers }),
@@ -148,6 +150,8 @@ export const api = {
 
   community: (id: string) => request<{ community: Community }>("GET", `/communities/${enc(id)}`),
   follow: (id: string, on: boolean) => request<{ ok: true }>(on ? "POST" : "DELETE", `/communities/${enc(id)}/follow`),
+  /** A notification for each new post in the community, or none. */
+  bell: (id: string, on: boolean) => request<{ belled: boolean }>(on ? "POST" : "DELETE", `/communities/${enc(id)}/bell`),
   posts: (id: string, sort: Sort, offset = 0, type: PostType | null = null) =>
     request<PostList>("GET", `/communities/${enc(id)}/posts?${qs({ sort, offset, type })}`),
   feed: (scope: "following" | "all", sort: Sort, offset = 0, type: PostType | null = null) =>
@@ -165,7 +169,9 @@ export const api = {
 
   /** supported: a suggestion the viewer supports. */
   post: (id: string) => request<PostDetail>("GET", `/posts/${enc(id)}`),
-  editPost: (id: string, body: string) => request<PostThread>("PATCH", `/posts/${enc(id)}`, { body }),
+  /** The text, and the chart: "keep" it, "remove" it, or a new one. */
+  editPost: (id: string, body: string, chart: ChartAttachment | "keep" | "remove" = "keep") =>
+    request<PostThread>("PATCH", `/posts/${enc(id)}`, { body, ...(chart === "remove" ? { remove_chart: true } : chart === "keep" ? {} : attachBody(chart)) }),
   deletePost: (id: string) => request<{ ok: true }>("DELETE", `/posts/${enc(id)}`),
   rate: (id: string, reason: Reason, on: boolean) => request<{ useful_count: number; flag_count: number } & Ratings>("POST", `/posts/${enc(id)}/rate`, { reason, on }),
   markAnswer: (id: string, commentId: string | null) => request<{ answer_id: string | null }>("POST", `/posts/${enc(id)}/answer`, { comment_id: commentId }),
@@ -173,7 +179,8 @@ export const api = {
     request<{ comment: Comment }>("POST", `/posts/${enc(postId)}/comments`, { body, parent_id: parentId, kind, ...attachBody(attach) }),
   editComment: (id: string, body: string) => request<{ comment: Comment }>("PATCH", `/comments/${enc(id)}`, { body }),
   deleteComment: (id: string) => request<{ ok: true }>("DELETE", `/comments/${enc(id)}`),
-  useful: (id: string, on: boolean) => request<{ useful_count: number; my_useful: boolean }>("POST", `/comments/${enc(id)}/useful`, { on }),
+  useful: (id: string, on: boolean, reason: "up" | "down" = "up") =>
+    request<{ useful_count: number; flag_count: number; my_useful: boolean; my_down: boolean }>("POST", `/comments/${enc(id)}/useful`, { on, reason }),
 
   report: (type: "post" | "comment", id: string, reason: ReportReason, details: string) =>
     request<{ ok: true }>("POST", "/reports", { target_type: type, target_id: id, reason, details }),

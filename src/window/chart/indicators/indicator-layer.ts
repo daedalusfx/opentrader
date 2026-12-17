@@ -253,8 +253,8 @@ function withGaps(data: PlotPoint[], bars: Bar[]): PlotPoint[] {
   return out;
 }
 
-/** Plot type of the Style tab (its ids) as a PineScript plot style. */
-function pineStyle(plotType: string | undefined): PlotStyle | undefined {
+/** Plot type of the Style tab (its ids) as a script plot style. */
+function plotStyleOf(plotType: string | undefined): PlotStyle | undefined {
   if (plotType === undefined) return undefined;
   return (plotType === 'steplinediamond' ? 'stepline_diamond' : plotType) as PlotStyle;
 }
@@ -471,6 +471,23 @@ export class IndicatorLayer {
 
   setOtherSymbols(store: OtherSymbolBars | null): void {
     this.otherSymbols = store;
+  }
+
+  private plotDefsMemo: { plots: IndicatorRegistryEntry['plotConfig']; key: string; defs: IndicatorRegistryEntry['plotConfig'] } | null = null;
+
+  /** The study's plots as this chart draws them: a script's plot takes the colour of its run on this chart's symbol
+   *  (the compile step declares the plots on a stand-in symbol, #454); the Style tab colour still wins. */
+  plotDefs(): IndicatorRegistryEntry['plotConfig'] {
+    const plots = this.entry?.plotConfig ?? [];
+    const colors = (this.lastResult as { plotColors?: Record<string, string> } | null)?.plotColors;
+    if (!colors || !plots.some((d) => colors[d.id] !== undefined && colors[d.id] !== d.color)) return plots;
+    // One list while the colours stay: a live update brings the same colours in a new object.
+    const key = JSON.stringify(colors);
+    const memo = this.plotDefsMemo;
+    if (memo?.plots === plots && memo.key === key) return memo.defs;
+    const defs = plots.map((d) => (colors[d.id] !== undefined && colors[d.id] !== d.color ? { ...d, color: colors[d.id] } : d));
+    this.plotDefsMemo = { plots, key, defs };
+    return defs;
   }
 
   /** Points of plot `index` (plotConfig order) of the last calculation, null before one. */
@@ -955,9 +972,9 @@ export class IndicatorLayer {
     const overrides: Record<string, PlotOverride> = {};
     let plots: Record<string, PlotPoint[]> = result.plots ?? {};
     const columns = new Map<string, { points: ColumnPoint[]; base: number }>();
-    for (const def of entry.plotConfig) {
+    for (const def of this.plotDefs()) {
       const ov = styles[def.id];
-      const style = pineStyle(ov?.plotType);
+      const style = plotStyleOf(ov?.plotType);
       const palette = plotPaletteOverride(def as PlotConfig & PlotPalette, ov);
       const shown = plotShown(def as PlotDefaultVisible, ov);
       overrides[def.id] = {
@@ -1024,7 +1041,7 @@ export class IndicatorLayer {
     renderer.render(
       {
         overlay: this.rendererOverlay,
-        plotConfig: library ? translatedPlotConfig(entry.plotConfig) : entry.plotConfig,
+        plotConfig: library ? translatedPlotConfig(this.plotDefs()) : this.plotDefs(),
         hlineConfig: styled.hlineConfig as IndicatorRegistryEntry["hlineConfig"],
         fillConfig: styled.fillConfig as IndicatorRegistryEntry["fillConfig"],
         arrowConfig: (entry as { arrowConfig?: never }).arrowConfig,
@@ -1089,7 +1106,7 @@ export class IndicatorLayer {
     columns: Map<string, { points: ColumnPoint[]; base: number }>,
   ): void {
     const series = this.renderer!.series();
-    const drawn = entry.plotConfig
+    const drawn = this.plotDefs()
       .filter((def) => plots[def.id]?.length && this.drawnByRenderer(def, overrides[def.id], result))
       .map((def) => ({ def, style: overrides[def.id].style ?? def.style ?? 'line' }));
     const plotCount = drawn.filter((d) => !ANCHOR_STYLES.has(d.style)).length;
@@ -1123,7 +1140,7 @@ export class IndicatorLayer {
       // No axis for this scale: no value label either.
       for (const s of series) applyChanged(s, { priceScaleId: this.detachedScale, lastValueVisible: false });
       const scale = (series[0] as ISeriesApi<SeriesType> | undefined)?.priceScale();
-      if (scale) applyChanged(scale, { visible: false });
+      if (scale) applyChanged(scale, { visible: false, scaleMargins: this.noScaleMargins(entry) });
     } else if (!ownScale) {
       // Over the series: on the series' scale (in a pane it shares with
       // another study the series has the other side); a study pane: on the
@@ -1204,6 +1221,15 @@ export class IndicatorLayer {
     if (this.lastInputs[def.visible] !== undefined) return Boolean(this.lastInputs[def.visible]);
     if (result.visibility?.[def.visible] !== undefined) return Boolean(result.visibility[def.visible]);
     return (result.plots?.[def.id] ?? []).some((p: PlotPoint) => p.value != null && !Number.isNaN(p.value));
+  }
+
+  /** Margins of the study's scale on no scale: the pane's (reference), or the ones its script declares
+   *  (`scale_margins`) when it is over the series (the reference applies a study's own margins there only). */
+  private noScaleMargins(entry: IndicatorRegistryEntry): { top: number; bottom: number } {
+    const pane = this.chart.options().overlayPriceScales.scaleMargins;
+    const declared = (entry.metadata as { scaleMargins?: { top?: number; bottom?: number } } | undefined)?.scaleMargins;
+    if (!declared || !this.pricePane) return { top: pane.top, bottom: pane.bottom };
+    return { top: declared.top ?? pane.top, bottom: declared.bottom ?? pane.bottom };
   }
 
   /** Pin a plot series to the entry's dedicated hidden scale when its
@@ -1316,7 +1342,7 @@ export class IndicatorLayer {
     const result = this.lastResult;
     if (!entry || !result?.plots) return [];
     const out: { title: string; value: number; color: string; shown: boolean }[] = [];
-    for (const plotDef of entry.plotConfig) {
+    for (const plotDef of this.plotDefs()) {
       const data: PlotPoint[] | undefined = result.plots[plotDef.id];
       const i = data?.length ? indexOfTime(data, time) : -1;
       const point = i >= 0 ? (data![i] as { value?: number | null; color?: string }) : undefined;
@@ -1347,7 +1373,7 @@ export class IndicatorLayer {
     // Loading without values yet (legend): every shown plot, its value not available.
     const loadingPlots = (): IndicatorLegendPlot[] =>
       withNa && entry && this.loading
-        ? entry.plotConfig.flatMap((p, index) =>
+        ? this.plotDefs().flatMap((p, index) =>
             p.display !== 'none' && (p.style ?? 'line') !== 'cross' && plotShown(p as PlotDefaultVisible, this.lastStyles[p.id]) ? [{ color: p.color ?? '#787b86', value: NaN, index }] : [],
           )
         : [];
@@ -1367,7 +1393,7 @@ export class IndicatorLayer {
       if (hit >= 0) idx = hit;
     }
     const out: IndicatorLegendPlot[] = [];
-    for (const [index, p] of entry.plotConfig.entries()) {
+    for (const [index, p] of this.plotDefs().entries()) {
       const style = this.lastStyles[p.id]?.plotType ?? p.style ?? 'line';
       if (style === 'cross') continue;
       if (!this.isPlotVisible(p, result, this.lastInputs)) continue;

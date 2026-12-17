@@ -18,6 +18,7 @@ import { Tooltip } from "../../../components/Tooltip";
 import { splitSymbol } from "../../../data/datafeed";
 import { readChartTokens } from "../chart-tokens";
 import { isDarkColor } from "../history-end-marker";
+import { iconNode } from "../inline-icon";
 import { getIndicatorEntry } from "../indicators/registry";
 import { typeIdOf } from "../indicators/study-id";
 import { MAIN_SOURCE_ID } from "../object-tree-sources";
@@ -27,6 +28,7 @@ import { ExtraAxesPrimitive, ExtraScaleModel, axisWidthFor, isExtraScaleId, setF
 import { type ChartCx } from "./context";
 import type { SourcesPatch } from "../../shell/chart-edits";
 import type { JSX } from "solid-js";
+import { paneSizeOf } from "../axis-width";
 
 /** A target of the price scale menu that is not the main series' scale. */
 export type ScaleTarget = { pane: number; libId: string; key: ScaleKey };
@@ -254,7 +256,7 @@ export function createScales(cx: ChartCx): ScalesApi {
     const chart = cx.chart!;
     const p = chart.panes()[pane];
     if (!p) return 0;
-    const h = chart.paneSize(pane).height;
+    const h = paneSizeOf(chart, pane).height;
     const all = p.getSeries();
     const on = all.filter((s) => (s.options() as { priceScaleId?: string }).priceScaleId === side);
     const lead = (cx.series && on.includes(cx.series as never) ? (cx.series as unknown as ISeriesApi<SeriesType>) : null) ?? on[0];
@@ -302,7 +304,7 @@ export function createScales(cx: ChartCx): ScalesApi {
       }
       for (const p of prims.values()) {
         if (p.prim.side !== side) continue;
-        const h = chart.paneSize(p.pane).height;
+        const h = paneSizeOf(chart, p.pane).height;
         for (const m of p.prim.scales) arr[m.scale.index] = Math.max(arr[m.scale.index], axisWidthFor(textWidth(m.paint(h, st.fontSize).texts, st.font), st.fontSize));
       }
       // The library's first axis is wider than measured: it keeps its width.
@@ -568,9 +570,7 @@ export function createScales(cx: ChartCx): ScalesApi {
                           </span>
                         }
                       >
-                        <svg viewBox="0 0 15 13" width="15" height="13" aria-hidden="true">
-                          <path fill="currentColor" fill-rule="evenodd" d="M4.1 1 1.14 6.5 4.1 12h6.8l2.96-5.5L10.9 1H4.1ZM15 6.5 11.5 0h-8L0 6.5 3.5 13h8L15 6.5ZM7.5 8a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Zm0 1a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z" />
-                        </svg>
+                        {iconNode("glyph-settings-15x13", { "aria-hidden": "true" })}
                       </Show>
                     </Show>
                   </div>

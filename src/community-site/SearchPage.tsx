@@ -9,7 +9,7 @@ import { api, type PostType, type SearchFilters, type SearchView } from "../data
 import { errorText } from "../community-shared/parts";
 import { plain } from "./Home";
 import { go, navigate, route } from "./router";
-import { SEARCH_ICON, TYPE_LABEL, TYPES, TickerTag, TypeTag, UserLink, age, date, postState } from "./ui";
+import { SEARCH_ICON, TYPE_LABEL, TYPES, TickerTag, TypeTag, UserLink, age, date, postHref, postState } from "./ui";
 
 const OUTCOMES: { id: string; label: string }[] = [
   { id: "target", label: "Target hit" },
@@ -63,14 +63,14 @@ export function SearchPage(props: { q: string }) {
     <button type="button" class="cs-facet" aria-pressed={fp.on} onClick={() => fp.onClick()}>
       <span class={"cs-box" + (fp.on ? " is-picked" : "")} />
       <span>{fp.label}</span>
-      <span class="cs-fog">{fp.n ?? 0}</span>
+      <span class="cs-fog">{view() ? (fp.n ?? 0) : ""}</span>
     </button>
   );
   return (
     <>
       <div class="cs-searchhead">
         <form class="cs-bigsearch" role="search" onSubmit={submit}>
-          <span class="cs-bigsearch-icon">{SEARCH_ICON(24, 2.2)}</span>
+          <span class="cs-bigsearch-icon">{SEARCH_ICON(24)}</span>
           <input value={q()} placeholder="Search posts, tickers, people" aria-label="Search" onInput={(e) => setQ(e.currentTarget.value)} ref={(el) => setTimeout(() => !props.q && el.focus())} />
         </form>
         <div class="cs-note">Try <code>$NVDA type:post-mortem</code> or <code>outcome:stopped</code> · <code>by:name</code> for one trader's posts</div>
@@ -97,7 +97,7 @@ export function SearchPage(props: { q: string }) {
         </aside>
         <main id="cs-main" class="cs-center is-wide">
           <div class="cs-head is-strong is-sub">
-            <h4>{view()?.total ?? 0} post{view()?.total === 1 ? "" : "s"}</h4>
+            <h4>{view() ? `${view()!.total} post${view()!.total === 1 ? "" : "s"}` : "\u00a0"}</h4>
             <span class="cs-fog cs-small">Sorted by usefulness · answered questions first</span>
           </div>
           <Show when={data.error}><p class="cs-error">{errorText(data.error)}</p></Show>
@@ -112,7 +112,7 @@ export function SearchPage(props: { q: string }) {
                       <TickerTag id={r.community.id} />
                       <span><UserLink name={r.author} /> · {Date.now() / 1000 - r.created_at < 30 * 86_400 ? age(r.created_at) : date(r.created_at)}</span>
                     </div>
-                    <a class="cs-result-t" href={`/p/${r.id}`} onClick={go(`/p/${r.id}`)}>{r.title}</a>
+                    <a class="cs-result-t" href={postHref(r)} onClick={go(postHref(r))}>{r.title}</a>
                     <p class="cs-item-ex">
                       <For each={marks(plain(r.snippet), terms(props.q))}>{(m) => (m.on ? <mark>{m.t}</mark> : <>{m.t}</>)}</For>
                     </p>

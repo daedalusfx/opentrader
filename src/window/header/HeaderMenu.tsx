@@ -11,7 +11,7 @@
 import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import { Tooltip } from "../../components/Tooltip";
-import { Icon } from "../../components/Icon";
+import { Icon, IconSvg } from "../../components/Icon";
 import { SwitchMark } from "../../components/form";
 import { favoriteIntervals, toggleFavoriteInterval } from "../chart/interval-favorites";
 import { favoriteChartTypes, toggleFavoriteChartType } from "../chart/chart-type-favorites";
@@ -55,20 +55,14 @@ type Props = {
   selectedRowId?: string;
   /** Fires before onClose when a row is clicked. */
   onSelect?: (rowId: string) => void;
+  /** The layout picker's "Sync in layout" switches (default shown; a Scalping Desk chart window's charts always
+   *  show its symbol and have none). */
+  layoutSync?: boolean;
 };
 
 function StarIcon(props: { filled: boolean }) {
   return (
-    <svg
-      viewBox="0 0 18 18"
-      width="14"
-      height="14"
-      fill={props.filled ? "currentColor" : "none"}
-      stroke="currentColor"
-      stroke-width={props.filled ? 0 : 1}
-    >
-      <path d="M9 1l2.35 4.76 5.26.77-3.8 3.7.9 5.24L9 13l-4.7 2.47.9-5.23-3.8-3.71 5.25-.77L9 1z" />
-    </svg>
+    <IconSvg name={props.filled ? "ui-star-fill-14" : "ui-star-14"} />
   );
 }
 
@@ -168,14 +162,7 @@ export function HeaderMenu(props: Props) {
                     onClick={() => setSectionFolded(f(), !folded())}
                   >
                     <span class="header-menu-fold-label">{section.header}</span>
-                    <svg class="header-menu-fold-chevron" viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
-                      <path
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1"
-                        d={folded() ? "M5 7.5 9 11l4-3.5" : "M5 10.5 9 7l4 3.5"}
-                      />
-                    </svg>
+                    <IconSvg name={folded() ? "ui-caret-down-18-xs" : "ui-caret-up-18-xs"} class="header-menu-fold-chevron" />
                   </button>
                 )}
               </Show>
@@ -351,9 +338,7 @@ export function HeaderMenu(props: Props) {
                               removeCustomInterval(row.id);
                             }}
                           >
-                            <svg viewBox="0 0 18 18" width="14" height="14">
-                              <path stroke="currentColor" stroke-width="1.2" fill="none" d="m4 4 10 10m0-10L4 14" />
-                            </svg>
+                            <IconSvg name="ui-x-14-9" />
                           </span>
                         </Tooltip>
                       </Show>
@@ -376,9 +361,7 @@ export function HeaderMenu(props: Props) {
                               removeIndicatorTemplate(templateId());
                             }}
                           >
-                            <svg viewBox="0 0 18 18" width="14" height="14">
-                              <path stroke="currentColor" stroke-width="1.2" fill="none" d="m4 4 10 10m0-10L4 14" />
-                            </svg>
+                            <IconSvg name="ui-x-14-9" />
                           </span>
                         </Tooltip>
                       </Show>
@@ -411,7 +394,7 @@ export function HeaderMenu(props: Props) {
             aspect (symbol / interval / crosshair / time / date range) across
             every pane of the active multi-chart layout. Clicking flips the
             switch without closing the menu. */}
-        <Show when={props.menuId === "layout-setup"}>
+        <Show when={props.menuId === "layout-setup" && props.layoutSync !== false}>
           <div class="header-menu-divider" role="separator" />
           {/* Sentence-case "Sync in layout" title. */}
           <div class="header-menu-section-title is-sync-title">Sync in layout</div>
@@ -431,12 +414,7 @@ export function HeaderMenu(props: Props) {
                 <span class="header-menu-label">{item.label}</span>
                 {/* Info icon (ⓘ) carrying the per-toggle tooltip. */}
                 <span class="header-menu-sync-info" title={item.tip} aria-label={item.tip}>
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="16" height="16">
-                    <path
-                      fill="currentColor"
-                      d="M9 17A8 8 0 1 0 9 1a8 8 0 0 0 0 16Zm1-12a1 1 0 1 1-2 0 1 1 0 0 1 2 0ZM8.5 9.5H7V8h3v6H8.5V9.5Z"
-                    />
-                  </svg>
+                  <IconSvg name="ui-info-fill-16" />
                 </span>
                 <SwitchMark variant="header" on={layoutSync()[item.key]} />
               </button>

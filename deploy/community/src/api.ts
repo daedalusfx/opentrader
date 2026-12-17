@@ -20,6 +20,7 @@ import { notBannedIn } from "./members";
 import { notify, notifyStatement } from "./notify";
 import { emptyRecord, openingState, parseIdea, quotes, recordsOf, reference, rewardRisk, rMultiple, round2 } from "./ideas";
 import { takeSnapshot } from "./snapshots";
+import { belled, bellNotices, mailAdmins, mailAlertsOf } from "./bells";
 import { cancelForDeletedAccount } from "./billing";
 import { deleteAll as deleteAllSynced } from "./sync";
 import { ANNOUNCEMENTS, BACKTESTS, GITHUB_REPO, HttpError, LIMITS, NAME_RE, SUGGESTIONS, hotRank, json, newId, now, parseCommunityId, senderHash, sha256Hex, str } from "./util";
@@ -65,7 +66,7 @@ function text(v: unknown, field: string, min: number, max: number): string {
 /** Where posts go: a US stock or ETF ticker, or General. */
 export const GENERAL = "c:general";
 
-function communityOut(row: Row, followed: boolean, mod: boolean): Community {
+function communityOut(row: Row, followed: boolean, mod: boolean, rung = false): Community {
   return {
     id: row.id,
     kind: row.kind,
@@ -74,6 +75,7 @@ function communityOut(row: Row, followed: boolean, mod: boolean): Community {
     post_count: row.post_count,
     min_account_days: row.min_account_days,
     followed,
+    belled: rung,
     is_mod: mod,
   };
 }
@@ -126,7 +128,8 @@ export async function ensureCommunity(env: Env, id: string): Promise<Row> {
 export async function getCommunity(env: Env, user: User | null, id: string): Promise<Response> {
   const row = await findCommunity(env, id);
   const followed = !!user && !row.virtual && !!(await env.DB.prepare("SELECT 1 FROM follows WHERE user_id = ? AND community_id = ?").bind(user.id, row.id).first());
-  return json({ community: communityOut(row, followed, await isMod(env, user, row.id)) });
+  const rung = !row.virtual && (await belled(env, user, row.id));
+  return json({ community: communityOut(row, followed, await isMod(env, user, row.id), rung) });
 }
 
 /** POST / DELETE /communities/:id/follow — "my tickers". */
@@ -257,7 +260,8 @@ export function postOut(r: Row, viewer: User | null, mod: boolean, withBody = tr
     // The shared chart: its state in the post (lists: symbol and interval only), its picture as a path on this server.
     chart: withBody ? chart : chart ? { symbol: chart.symbol, interval: chart.interval, drawings: [] } : null,
     has_chart: shown && !!r.chart,
-    image_url: shown && r.has_image ? `/images/${r.id}` : null,
+    // An edit can replace the picture under the same address: the edit time tells the browsers' copies apart.
+    image_url: shown && r.has_image ? `/images/${r.id}${r.edited_at ? `?v=${r.edited_at}` : ""}` : null,
   };
 }
 
@@ -347,7 +351,7 @@ export function projectVoice(env: Env, u: User): boolean {
 
 /** POST /communities/:id/posts {type, title, body, idea?, linked_id?, origin?, snapshot_id? | chart+image}; a backtest
  *  comes from the posting API only, with its summary checked (backtests.ts). */
-export async function createPost(env: Env, user: User | null, request: Request, id: string, body: any, backtest?: string): Promise<Response> {
+export async function createPost(env: Env, user: User | null, request: Request, id: string, body: any, backtest?: string, ctx?: ExecutionContext): Promise<Response> {
   const u = writer(user);
   // Apps from before post types send none: an analysis; their theme communities are General now.
   const type = (str(body?.type) || "analysis") as PostType;
@@ -412,14 +416,21 @@ export async function createPost(env: Env, user: User | null, request: Request, 
   const watchers = type === "idea"
     ? (await env.DB.prepare("SELECT user_id FROM watches WHERE author_id = ?").bind(u.id).all<{ user_id: string }>()).results
     : [];
+  // The bell of the community: once per member, a watcher of the author already hears of the idea.
+  const watching = new Set(watchers.map((w) => w.user_id));
+  const rung = (await bellNotices(env, community.id, { id: postId, authorId: u.id, author: u.name, title })).filter((b) => !watching.has(b.userId));
   await env.DB.batch([
     env.DB.prepare(`INSERT INTO posts (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`).bind(...keys.map((k) => cols[k])),
     env.DB.prepare("UPDATE communities SET post_count = post_count + 1 WHERE id = ?").bind(community.id),
     ...(suggestion ? [env.DB.prepare("INSERT INTO ratings (user_id, target_type, target_id, reason, created_at) VALUES (?, 'post', ?, 'support', ?)").bind(u.id, postId, at)] : []),
     // "Notify me of new ideas".
     ...watchers.map((w) => notifyStatement(env, w.user_id, { kind: "idea", postId, actor: u.name, text: title })!),
+    ...rung.map((b) => b.statement),
   ]);
   await flagSameText(env, contentHash);
+  const mail = mailAdmins(env, u, { kind: "post", postId, title, community: community.title, communityId: community.id, body: content });
+  if (ctx) ctx.waitUntil(mail);
+  else await mail;
   return getPost(env, user, postId, 201);
 }
 
@@ -465,7 +476,9 @@ function commentOut(r: Row, viewer: User | null, mod: boolean, postAuthor: strin
     kind: r.kind ?? null,
     body: shown ? r.body : "",
     useful_count: r.useful_count ?? 0,
+    flag_count: r.flag_count ?? 0,
     my_useful: !!r.my_useful,
+    my_down: !!r.my_down,
     created_at: r.created_at,
     edited_at: r.edited_at,
     deleted: !!r.deleted,
@@ -491,9 +504,9 @@ export async function getPost(env: Env, user: User | null, id: string, status = 
   const row = await postRow(env, id);
   const mod = await isMod(env, user, row.community_id);
   const { results } = await env.DB.prepare(
-    `SELECT c.*, u.name AS author_name, r.reason IS NOT NULL AS my_useful FROM comments c
+    `SELECT c.*, u.name AS author_name, r.reason = 'useful' AS my_useful, r.reason = 'down' AS my_down FROM comments c
        LEFT JOIN users u ON u.id = c.author_id
-       LEFT JOIN ratings r ON r.user_id = ? AND r.target_type = 'comment' AND r.target_id = c.id AND r.reason = 'useful'
+       LEFT JOIN ratings r ON r.user_id = ? AND r.target_type = 'comment' AND r.target_id = c.id AND r.reason IN ('useful', 'down')
       WHERE c.post_id = ? ORDER BY c.created_at LIMIT ?`,
   )
     .bind(user?.id ?? "", id, LIMITS.commentsPerPost)
@@ -513,13 +526,31 @@ export async function getPost(env: Env, user: User | null, id: string, status = 
 }
 
 /** PATCH /posts/:id {body} — the author edits the text (the title and an idea's levels stay). */
+/** PATCH /posts/:id {body?, snapshot_id? | chart+image?, remove_chart?} — by its author: the text, and the chart
+ *  replaced (a snapshot, or the chart sent with the edit) or taken off. A text left out stays; an idea keeps the chart
+ *  it was posted with, like its levels, and a backtest's charts are part of it. */
 export async function editPost(env: Env, user: User | null, id: string, body: any): Promise<Response> {
   const u = writer(user);
   const row = await postRow(env, id);
   if (row.author_id !== u.id || row.deleted || row.removed) throw new HttpError(403, "You can't edit this post.");
-  const content = str(body?.body).trim();
+  const content = typeof body?.body === "string" ? body.body.trim() : row.body;
   if (content.length > LIMITS.bodyMax) throw new HttpError(400, `The text is longer than ${LIMITS.bodyMax} characters.`);
-  await env.DB.prepare("UPDATE posts SET body = ?, edited_at = ? WHERE id = ?").bind(content, now(), id).run();
+  const removeChart = body?.remove_chart === true;
+  const { chart, image } = removeChart ? { chart: null, image: null } : await attachment(env, u, body);
+  const chartChange = removeChart || !!chart || !!image;
+  if (chartChange && (row.type === "idea" || row.type === "backtest")) {
+    throw new HttpError(400, row.type === "idea" ? "An idea keeps the chart it was posted with." : "A backtest's charts come with it.");
+  }
+  // A new picture under the same address: the post's edit time is in the address it is shown at (postOut).
+  if (image) await saveImage(env, id, image);
+  else if (removeChart && row.has_image) await deleteImages(env, [id]);
+  const sets = ["body = ?", "edited_at = ?"];
+  const values: unknown[] = [content, now()];
+  if (chartChange) {
+    sets.push("chart = ?", "has_image = ?");
+    values.push(chart ? JSON.stringify(chart) : null, image ? 1 : 0);
+  }
+  await env.DB.prepare(`UPDATE posts SET ${sets.join(", ")} WHERE id = ?`).bind(...values, id).run();
   return getPost(env, user, id);
 }
 
@@ -588,14 +619,16 @@ export async function createComment(env: Env, user: User | null, request: Reques
     ),
     env.DB.prepare("UPDATE posts SET comment_count = comment_count + 1 WHERE id = ?").bind(postId),
   ]);
-  const row = await env.DB.prepare("SELECT c.*, ? AS author_name, 0 AS my_useful FROM comments c WHERE c.id = ?").bind(u.name, id).first<Row>();
+  const row = await env.DB.prepare("SELECT c.*, ? AS author_name, 0 AS my_useful, 0 AS my_down FROM comments c WHERE c.id = ?").bind(u.name, id).first<Row>();
   const record = (await recordsOf(env, [u.id])).get(u.id) ?? emptyRecord();
   // The person replied to hears of it; the post's readers see it come in.
   const to = parentId ? parentAuthor : post.author_id;
   if (to && to !== u.id) await notify(env, to, { kind: "reply", postId, commentId: id, actor: u.name, text: content.slice(0, 200) });
   const live = broadcast(env, postId, { type: "comment", comment: commentOut(row!, null, false, post.author_id, record) });
-  if (ctx) ctx.waitUntil(live);
-  else await live;
+  const community = await env.DB.prepare("SELECT title FROM communities WHERE id = ?").bind(post.community_id).first<{ title: string }>();
+  const mail = mailAdmins(env, u, { kind: "reply", postId, title: post.title, community: community?.title ?? "", communityId: post.community_id, body: content });
+  if (ctx) ctx.waitUntil(Promise.all([live, mail]));
+  else await Promise.all([live, mail]);
   return json({ comment: commentOut(row!, u, false, post.author_id, record) }, 201);
 }
 
@@ -653,7 +686,8 @@ export async function ratePost(env: Env, user: User | null, id: string, body: an
   return json({ useful_count: counts!.useful_count, flag_count: counts!.flag_count, ...(await postRatings(env, id, u)) });
 }
 
-/** POST /comments/:id/useful {on} */
+/** POST /comments/:id/useful {on, reason?: "up" | "down"} — a thumb up (the app's older "useful", the default) or
+ *  down on a reply, on or off; the other one goes. */
 export async function rateComment(env: Env, user: User | null, id: string, body: any): Promise<Response> {
   const u = writer(user);
   const row = await commentRow(env, id);
@@ -661,14 +695,20 @@ export async function rateComment(env: Env, user: User | null, id: string, body:
   if (row.author_id === u.id) throw new HttpError(403, "Readers rate a reply, not its author.");
   await notBannedIn(env, u, row.community_id);
   const on = body?.on !== false;
-  await env.DB.batch([
-    on
-      ? env.DB.prepare("INSERT OR IGNORE INTO ratings (user_id, target_type, target_id, reason, created_at) VALUES (?, 'comment', ?, 'useful', ?)").bind(u.id, id, now())
-      : env.DB.prepare("DELETE FROM ratings WHERE user_id = ? AND target_type = 'comment' AND target_id = ?").bind(u.id, id),
-    env.DB.prepare("UPDATE comments SET useful_count = (SELECT COUNT(*) FROM ratings WHERE target_type = 'comment' AND target_id = ?1) WHERE id = ?1").bind(id),
-  ]);
-  const r = await env.DB.prepare("SELECT useful_count FROM comments WHERE id = ?").bind(id).first<{ useful_count: number }>();
-  return json({ useful_count: r!.useful_count, my_useful: on });
+  const reason = body?.reason === "down" ? "down" : "useful";
+  const stmts: D1PreparedStatement[] = [env.DB.prepare("DELETE FROM ratings WHERE user_id = ? AND target_type = 'comment' AND target_id = ?").bind(u.id, id)];
+  if (on) stmts.push(env.DB.prepare("INSERT INTO ratings (user_id, target_type, target_id, reason, created_at) VALUES (?, 'comment', ?, ?, ?)").bind(u.id, id, reason, now()));
+  stmts.push(
+    env.DB.prepare(
+      `UPDATE comments SET
+         useful_count = (SELECT COUNT(*) FROM ratings WHERE target_type = 'comment' AND target_id = ?1 AND reason = 'useful'),
+         flag_count = (SELECT COUNT(*) FROM ratings WHERE target_type = 'comment' AND target_id = ?1 AND reason = 'down')
+       WHERE id = ?1`,
+    ).bind(id),
+  );
+  await env.DB.batch(stmts);
+  const r = await env.DB.prepare("SELECT useful_count, flag_count FROM comments WHERE id = ?").bind(id).first<{ useful_count: number; flag_count: number }>();
+  return json({ useful_count: r!.useful_count, flag_count: r!.flag_count, my_useful: on && reason === "useful", my_down: on && reason === "down" });
 }
 
 // ── Reports and moderation ──────────────────────────────────────────────
@@ -860,6 +900,7 @@ export async function me(env: Env, user: User | null): Promise<Response> {
     user: { id: u.id, name: u.name, role: u.role, created_at: u.created_at, banned_until: u.banned_until, ban_reason: u.ban_reason, post_checked: !!u.post_checked, bio },
     moderates: u.role === "admin" ? "all" : await moderated(env, u),
     follows,
+    ...(u.role === "admin" ? { mail_alerts: await mailAlertsOf(env, u) } : {}),
   });
 }
 

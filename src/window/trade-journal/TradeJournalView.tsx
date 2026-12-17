@@ -9,13 +9,14 @@ import { numberFormat } from "../../i18n/format";
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
 import { Icon } from "../../components/Icon";
 import { Tooltip } from "../../components/Tooltip";
-import { Popover, PopItem } from "../screener/Popover";
+import { Popover, PopDivider, PopItem } from "../screener/Popover";
 import { requestShare } from "../../data/community/share";
 import { shareListSeed, shareTradeSeed } from "../../data/trade-journal-share";
 import { tradeJournal, type JournalTrade, type SortCol } from "../../data/trade-journal";
-import { GROUP_LABELS, durationText, groupTrades, tradeDateText, type GroupBy } from "../../data/trade-journal-calc";
+import { GROUP_LABELS, durationText, groupTrades, groupsReversed, netByCurrency, tradeDatesText, type GroupBy } from "../../data/trade-journal-calc";
+import { SelectControl } from "../../components/form";
 import { pickTradeFile } from "./ImportTradesDialog";
-import { translatePlural, translateWith } from "../../i18n/translator";
+import { translate, translatePlural, translateWith } from "../../i18n/translator";
 
 type Props = {
   /** Chart time zone (IANA): times and day groups are read in it. */
@@ -25,7 +26,7 @@ type Props = {
 const ROW = 32;
 const OVERSCAN = 10;
 
-type Item = { kind: "group"; key: string; label: string; count: number; computed: number; wins: number; pnl: number } | { kind: "trade"; t: JournalTrade; n: number };
+type Item = { kind: "group"; key: string; label: string; count: number; computed: number; wins: number; nets: Net[] } | { kind: "trade"; t: JournalTrade; n: number };
 
 const COLUMNS: { id: SortCol | null; label: string; width: string; end?: boolean; title?: string }[] = [
   { id: null, label: "#", width: "56px" },
@@ -36,7 +37,7 @@ const COLUMNS: { id: SortCol | null; label: string; width: string; end?: boolean
   { id: null, label: "Qty", width: "70px", end: true },
   { id: null, label: "Entry price", width: "100px", end: true },
   { id: null, label: "Exit price", width: "100px", end: true },
-  { id: "pnl", label: "P&L", width: "110px", end: true },
+  { id: "pnl", label: "P&L", width: "130px", end: true },
   { id: "pnlPct", label: "P&L %", width: "90px", end: true },
   { id: "runUpPct", label: "Run-up %", width: "90px", end: true, title: "Largest move in the trade's favour, from the entry price" },
   { id: "drawdownPct", label: "Drawdown %", width: "100px", end: true, title: "Largest move against the trade, from the entry price" },
@@ -55,6 +56,27 @@ const signed = (v: number) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${num().format
 const pct = (v: number, sign = true) => `${sign && v > 0 ? "+" : v < 0 ? "−" : ""}${(Math.abs(v) * 100).toFixed(2)}%`;
 const tradesText = (n: number) => translatePlural(n, { one: "{0} trade", other: "{0} trades" }, n);
 const tone = (v: number) => (v > 0 ? "is-positive" : v < 0 ? "is-negative" : "");
+
+type Net = ReturnType<typeof netByCurrency>[number];
+
+/** Net P&L with its currency; one total per currency when the trades are in several. */
+function NetPnl(props: { nets: Net[] }) {
+  return (
+    <For each={props.nets.length ? props.nets : [{ currency: null, pnl: 0, count: 0 }]}>
+      {(n, i) => (
+        <>
+          {i() > 0 ? " · " : ""}
+          <span class={`ot-value ${tone(n.pnl)}`}>
+            {signed(n.pnl)}
+            <Show when={n.currency}>
+              {(c) => <span data-no-translate> {c()}</span>}
+            </Show>
+          </span>
+        </>
+      )}
+    </For>
+  );
+}
 
 function sortValue(t: JournalTrade, col: SortCol): number | string {
   switch (col) {
@@ -81,7 +103,6 @@ export function TradeJournalView(props: Props) {
   let scroller!: HTMLDivElement;
   const [scrollTop, setScrollTop] = createSignal(0);
   const [viewH, setViewH] = createSignal(300);
-  const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set());
   /** Trades picked with Ctrl / Shift + click (a list to share). */
   const [picked, setPicked] = createSignal<Set<string>>(new Set());
   /** Context menu at the pointer: a trade's, or a group's. */
@@ -95,6 +116,15 @@ export function TradeJournalView(props: Props) {
 
   const journal = () => tradeJournal.active();
   const prefs = () => tradeJournal.prefs();
+  /** Folded groups, kept by the journal store: closing the panel keeps them. */
+  const collapsed = createMemo(() => {
+    const j = journal();
+    return j ? tradeJournal.folded(j.id, prefs().groupBy) : new Set<string>();
+  });
+  const setCollapsed = (keys: Set<string>) => {
+    const j = journal();
+    if (j) tradeJournal.setFolded(j.id, prefs().groupBy, keys);
+  };
 
   /** Trade numbers: entry order in the journal. */
   const numbers = createMemo(() => new Map((journal()?.trades ?? []).map((t, i) => [t.id, i + 1])));
@@ -109,13 +139,14 @@ export function TradeJournalView(props: Props) {
     });
     return list;
   });
-  const groups = createMemo(() => groupTrades(sorted(), prefs().groupBy, props.timeZone));
+  // Sorting on the grouped column (Entry for dates) orders the groups too.
+  const groups = createMemo(() => groupTrades(sorted(), prefs().groupBy, props.timeZone, groupsReversed(prefs().groupBy, prefs().sort)));
   const items = createMemo<Item[]>(() => {
     const out: Item[] = [];
     const nums = numbers();
     const grouped = prefs().groupBy !== "none";
     for (const g of groups()) {
-      if (grouped) out.push({ kind: "group", key: g.key, label: g.label, count: g.trades.length, computed: g.computed, wins: g.wins, pnl: g.pnl });
+      if (grouped) out.push({ kind: "group", key: g.key, label: g.label, count: g.trades.length, computed: g.computed, wins: g.wins, nets: netByCurrency(g.trades) });
       if (grouped && collapsed().has(g.key)) continue;
       for (const t of g.trades) out.push({ kind: "trade", t, n: nums.get(t.id) ?? 0 });
     }
@@ -134,14 +165,13 @@ export function TradeJournalView(props: Props) {
     const ts = journal()?.trades ?? [];
     const done = ts.filter((t) => t.calc);
     const wins = done.filter((t) => t.calc!.pnl > 0).length;
-    const pnl = done.reduce((s, t) => s + t.calc!.pnl, 0);
+    const nets = netByCurrency(done);
     const pending = ts.filter((t) => t.status === "pending").length;
     const failed = ts.filter((t) => t.status === "unknown" || t.status === "nodata").length;
-    return { count: ts.length, done: done.length, wins, pnl, pending, failed };
+    return { count: ts.length, done: done.length, wins, nets, pending, failed };
   });
 
-  // Collapsed groups belong to one grouping; picked trades to one journal.
-  createEffect(on(() => [prefs().groupBy, journal()?.id], () => setCollapsed(new Set<string>()), { defer: true }));
+  // Picked trades belong to one journal.
   createEffect(on(() => journal()?.id, () => setPicked(new Set<string>()), { defer: true }));
 
   function show(t: JournalTrade, replay = false) {
@@ -207,6 +237,10 @@ export function TradeJournalView(props: Props) {
     const s = prefs().sort;
     tradeJournal.setPrefs({ sort: { col, desc: s.col === col ? !s.desc : col !== "symbol" } });
   }
+  const grouped = () => prefs().groupBy !== "none" && groups().length > 0;
+  const anyExpanded = () => groups().some((g) => !collapsed().has(g.key));
+  const collapseAll = () => setCollapsed(new Set(groups().map((g) => g.key)));
+  const expandAll = () => setCollapsed(new Set<string>());
   function toggleGroup(key: string) {
     const next = new Set(collapsed());
     if (next.has(key)) next.delete(key);
@@ -221,26 +255,37 @@ export function TradeJournalView(props: Props) {
     <div class="tj-view" data-name="trade-journal">
       <div class="tj-toolbar">
         <Show when={journal()}>{(j) => <span class="tj-journal-name">{j().name}</span>}</Show>
-        <label class="tj-toolbar-label">
+        <div class="tj-toolbar-label">
           Group by
-          <select class="tj-select" value={prefs().groupBy} onChange={(e) => tradeJournal.setPrefs({ groupBy: e.currentTarget.value as GroupBy })}>
-            <For each={GROUPS}>{(g) => <option value={g}>{GROUP_LABELS[g]}</option>}</For>
-          </select>
-        </label>
-        <label class="tj-toolbar-label">
+          <SelectControl
+            class="tj-select-ctl"
+            value={prefs().groupBy}
+            options={GROUPS}
+            width={140}
+            data
+            labelOf={(g) => translate(GROUP_LABELS[g as GroupBy])}
+            onPick={(g) => tradeJournal.setPrefs({ groupBy: g as GroupBy })}
+          />
+        </div>
+        <div class="tj-toolbar-label">
           Chart interval
-          <select class="tj-select" value={prefs().interval} onChange={(e) => tradeJournal.setPrefs({ interval: e.currentTarget.value as "auto" | "keep" })}>
-            <option value="auto">Fit the trade</option>
-            <option value="keep">Keep the chart's</option>
-          </select>
-        </label>
+          <SelectControl
+            class="tj-select-ctl"
+            value={prefs().interval}
+            options={["auto", "keep"]}
+            width={150}
+            data
+            labelOf={(v) => translate(v === "auto" ? "Fit the trade" : "Keep the chart's")}
+            onPick={(v) => tradeJournal.setPrefs({ interval: v as "auto" | "keep" })}
+          />
+        </div>
         <Show when={journal()}>
           <div class="tj-summary">
             <span>{tradesText(summary().count)}</span>
             <Show when={summary().done > 0}>
               <span>{translateWith("Win rate {0}%", ((summary().wins / summary().done) * 100).toFixed(1))}</span>
               <span>
-                Net P&L <span class={tone(summary().pnl)}>{signed(summary().pnl)}</span>
+                Net P&L <NetPnl nets={summary().nets} />
               </span>
             </Show>
             <Show when={summary().pending > 0}>
@@ -253,7 +298,19 @@ export function TradeJournalView(props: Props) {
         </Show>
       </div>
 
-      <div class="tj-scroll" ref={scroller} tabIndex={0} onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)} onKeyDown={onKeyDown}>
+      <div
+        class="tj-scroll"
+        ref={scroller}
+        tabIndex={0}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        onKeyDown={onKeyDown}
+        onContextMenu={(e) => {
+          // Rows and groups open their own menu; the rest of the list, the grouping's.
+          if (!grouped() || (e.target as HTMLElement).closest(".tj-row, .tj-group")) return;
+          e.preventDefault();
+          setMenu({ x: e.clientX, y: e.clientY });
+        }}
+      >
         <Show
           when={journal()}
           fallback={
@@ -302,20 +359,20 @@ export function TradeJournalView(props: Props) {
                       }}
                     >
                       <span class="tj-group-caret" classList={{ "is-collapsed": collapsed().has(item.key) }}>
-                        <Icon name="st-footer-tab-caret" />
+                        <Icon name="glyph-caret-down-18" size={18} />
                       </span>
                       <span class="tj-group-label">{item.label}</span>
                       <span class="tj-muted">{tradesText(item.count)}</span>
                       <Show when={item.computed > 0}>
                         <span class="tj-muted">{translateWith("Win rate {0}%", ((item.wins / item.computed) * 100).toFixed(1))}</span>
-                        <span class={tone(item.pnl)}>{signed(item.pnl)}</span>
+                        <NetPnl nets={item.nets} />
                       </Show>
                     </div>
                   );
                 }
                 const t = item.t;
                 const c = t.calc;
-                const zone = t.dateOnly ? t.zone : props.timeZone;
+                const dates = tradeDatesText(t, props.timeZone);
                 return (
                   <div
                     class="tj-row"
@@ -337,8 +394,8 @@ export function TradeJournalView(props: Props) {
                       {t.symbol}
                       <span class={t.side === "long" ? "st-side-long" : "st-side-short"}>{t.side === "long" ? "Long" : "Short"}</span>
                     </span>
-                    <span class="tj-td">{tradeDateText(t.entryTime, zone, t.dateOnly)}</span>
-                    <span class="tj-td">{tradeDateText(t.exitTime, zone, t.dateOnly)}</span>
+                    <span class="tj-td">{dates.entry}</span>
+                    <span class="tj-td">{dates.exit}</span>
                     <span class="tj-td is-end">{durationText(t)}</span>
                     <span class="tj-td is-end">{t.qty !== undefined ? qtyFmt().format(t.qty) : "—"}</span>
                     <span class="tj-td is-end" classList={{ "tj-estimated": !!c?.entryEstimated }} title={c?.entryEstimated ? "Read on the bars (not in the file)" : undefined}>
@@ -347,7 +404,16 @@ export function TradeJournalView(props: Props) {
                     <span class="tj-td is-end" classList={{ "tj-estimated": !!c?.exitEstimated }} title={c?.exitEstimated ? "Read on the bars (not in the file)" : undefined}>
                       {c ? price(c.exitPrice) : t.exitPrice !== undefined ? price(t.exitPrice) : "—"}
                     </span>
-                    <span class={`tj-td is-end ${c ? tone(c.pnl) : ""}`}>{c ? signed(c.pnl) : "—"}</span>
+                    <span class={`tj-td is-end ${c ? tone(c.pnl) : ""}`}>
+                      {c ? (
+                        <span class="ot-value">
+                          {signed(c.pnl)}
+                          <Show when={t.currency}>{(cur) => <span data-no-translate> {cur()}</span>}</Show>
+                        </span>
+                      ) : (
+                        "—"
+                      )}
+                    </span>
                     <span class={`tj-td is-end ${c ? tone(c.pnlPct) : ""}`}>{c ? pct(c.pnlPct) : "—"}</span>
                     <span class="tj-td is-end">{c ? pct(c.runUpPct, false) : "—"}</span>
                     <span class="tj-td is-end">{c ? pct(c.drawdownPct, false) : "—"}</span>
@@ -400,6 +466,13 @@ export function TradeJournalView(props: Props) {
                   <PopItem title={translateWith("Share {0} to Community…", tradesText(list.length))} onClick={run(() => shareList(list))} />
                 </Show>
                 <Show when={group}>{(g) => <PopItem title={translateWith("Share {0} to Community…", g().label)} onClick={run(() => shareList(g().trades, g().label))} />}</Show>
+                <Show when={grouped()}>
+                  <Show when={trade || group}>
+                    <PopDivider />
+                  </Show>
+                  <PopItem title="Collapse all" disabled={!anyExpanded()} onClick={run(collapseAll)} />
+                  <PopItem title="Expand all" disabled={collapsed().size === 0} onClick={run(expandAll)} />
+                </Show>
               </Popover>
             </>
           );

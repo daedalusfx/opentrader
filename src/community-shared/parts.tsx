@@ -3,16 +3,17 @@
  * the post's type and an idea's levels and state, the rendered text, the
  * report, reason and ban forms, the sign-in box.
  */
-import { For, Show, createSignal } from "solid-js";
+import { For, Show, createRenderEffect, createSignal, untrack } from "solid-js";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Icon } from "../components/Icon";
-import { renderMarkdown } from "../data/community/markdown";
+import { Icon, IconSvg } from "../components/Icon";
+import { SelectControl } from "../components/form";
+import { codeBlocks, renderMarkdown } from "../data/community/markdown";
 import { chartBridge } from "../data/community/chart-share";
 import { cancelCheck, checkError, openCheck, pending as checkPending, waiting as checkWaiting } from "../data/community/posting-check";
 import { api, CommunityError, type Idea, type Post, type ReportReason } from "../data/community/api";
 import { TYPE_LABEL, age, dateTime, day, ideaState, postState, price, recordLine } from "../data/community/format";
 import { signIn, cancelSignIn, signingIn, PROVIDER_LABELS } from "../data/community/session";
-import { translateWith } from "../i18n/translator";
+import { translate, translatePlural, translateWith } from "../i18n/translator";
 
 export const RULES_URL = "https://opentrader.markets/community-rules.html";
 export const TERMS_URL = "https://opentrader.markets/terms.html";
@@ -52,8 +53,126 @@ function onLinkClick(e: MouseEvent) {
   void openUrl(a.href).catch((err) => console.warn("[community] link not opened", err));
 }
 
-export function MarkdownBody(props: { text: string; class?: string }) {
-  return <div class={"cm-markdown " + (props.class ?? "")} innerHTML={renderMarkdown(props.text)} onClick={onLinkClick} />;
+/** A text box as tall as its text (up to the CSS max-height): a long post or reply is read whole while edited. */
+export function growToText(el: HTMLTextAreaElement): void {
+  // Measuring shrinks the box for a moment: the page (or the panel) around it keeps its place.
+  let scroller: HTMLElement | null = el.parentElement;
+  while (scroller && !(scroller.scrollHeight > scroller.clientHeight && /auto|scroll/.test(getComputedStyle(scroller).overflowY))) scroller = scroller.parentElement;
+  const top = scroller ? scroller.scrollTop : window.scrollY;
+  el.style.height = "auto";
+  el.style.height = `${el.scrollHeight + 2}px`;
+  // The shrunk box took the scroll bar away, so the text was measured wider than it is now: grow to what overflows.
+  for (let i = 0; i < 3 && el.scrollHeight > el.clientHeight; i++) el.style.height = `${el.scrollHeight + 2}px`;
+  if (scroller) scroller.scrollTop = top;
+  else window.scrollTo(window.scrollX, top);
+}
+
+/** growToText now and whenever the box's width changes (a scroll bar that appears, a panel resized): the text
+ *  wraps again, so its height changes too. */
+export function keepGrownToText(el: HTMLTextAreaElement): void {
+  growToText(el);
+  let width = el.clientWidth;
+  new ResizeObserver(() => {
+    if (el.clientWidth === width) return;
+    width = el.clientWidth;
+    growToText(el);
+  }).observe(el);
+}
+
+/** A button over a code block of a rendered text (its label already in the page's language). */
+export type CodeTool = { label: string; title?: string; run: (button: HTMLButtonElement) => void };
+
+/** Copies the block's code; the button reads "Copied" a moment. Refused (no clipboard access): the code is selected,
+ *  for Ctrl+C. */
+export function copyCodeTool(code: string): CodeTool {
+  return {
+    label: translate("Copy"),
+    title: translate("Copy the code"),
+    run: (b) => {
+      const selectCode = () => {
+        const box = b.closest(".cm-codebox");
+        const pre = box?.querySelector("pre");
+        if (!box || !pre) return;
+        showCode(box, true);
+        window.getSelection()?.selectAllChildren(pre);
+      };
+      if (!navigator.clipboard) return selectCode();
+      navigator.clipboard.writeText(code).then(() => {
+        b.textContent = translate("Copied");
+        setTimeout(() => (b.textContent = translate("Copy")), 1500);
+      }, selectCode);
+    },
+  };
+}
+
+/** A code block longer than this starts hidden, its head showing what it is (as a script's page keeps its source
+ *  behind a tab): the post reads as text first. */
+const SHOWN_LINES = 20;
+
+/** Shows or hides a code box's code; its button says what it does next. */
+function showCode(box: Element, on: boolean): void {
+  box.classList.toggle("is-hidden", !on);
+  const b = box.querySelector<HTMLButtonElement>(".cm-code-toggle");
+  if (!b) return;
+  b.textContent = translate(on ? "Hide code" : "Show code");
+  b.setAttribute("aria-expanded", String(on));
+}
+
+function codeButton(label: string, title: string | undefined, run: (b: HTMLButtonElement) => void): HTMLButtonElement {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "cm-code-btn";
+  b.textContent = label;
+  if (title) b.title = title;
+  b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    run(b);
+  });
+  return b;
+}
+
+/** The rendered text. Each code block is in a box: its language and length, `codeTools`' buttons (given its code
+ *  and its place in the text) and Show / Hide code over its numbered, coloured lines. */
+export function MarkdownBody(props: { text: string; class?: string; codeTools?: (code: string, index: number) => CodeTool[] }) {
+  const el = (<div class={"cm-markdown " + (props.class ?? "")} onClick={onLinkClick} />) as HTMLDivElement;
+  // A render effect, as the innerHTML it replaces: the text is in place when the element is.
+  createRenderEffect(() => {
+    const text = props.text;
+    const tools = props.codeTools;
+    el.innerHTML = renderMarkdown(text);
+    const codes = codeBlocks(text);
+    for (const pre of el.querySelectorAll<HTMLElement>("pre[data-block]")) {
+      const index = Number(pre.dataset.block);
+      const code = codes[index];
+      if (code === undefined) continue;
+      const lines = code.split("\n").length;
+      const box = document.createElement("div");
+      box.className = "cm-codebox";
+      const head = document.createElement("div");
+      head.className = "cm-code-head";
+      const what = document.createElement("span");
+      what.className = "cm-code-what";
+      const lang = document.createElement("span");
+      lang.textContent = pre.dataset.lang ?? translate("Code");
+      // A language's name is a name; "Code" is looked up when the page's language changes.
+      if (pre.dataset.lang) lang.setAttribute("data-no-translate", "");
+      const count = document.createElement("span");
+      count.className = "cm-code-lines";
+      count.textContent = translatePlural(lines, { one: "{0} line", other: "{0} lines" });
+      what.append(lang, count);
+      head.append(what);
+      for (const t of tools ? untrack(() => tools(code, index)) : []) head.append(codeButton(t.label, t.title, t.run));
+      const toggle = codeButton("", undefined, () => showCode(box, box.classList.contains("is-hidden")));
+      toggle.classList.add("cm-code-toggle");
+      head.append(toggle);
+      // Code is never looked up in the page's language.
+      pre.setAttribute("data-no-translate", "");
+      pre.before(box);
+      box.append(head, pre);
+      showCode(box, lines <= SHOWN_LINES);
+    }
+  });
+  return el;
 }
 
 export function ExternalLink(props: { href: string; children: any }) {
@@ -67,10 +186,7 @@ export function ExternalLink(props: { href: string; children: any }) {
 /** A thumb up, or down. */
 export function Thumb(props: { down?: boolean }) {
   return (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style={props.down ? { transform: "scaleY(-1)" } : undefined}>
-      <path d="M7 10v12" />
-      <path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" />
-    </svg>
+    <IconSvg name={props.down ? "ui-thumb-down-16" : "ui-thumb-up-16"} />
   );
 }
 
@@ -303,9 +419,13 @@ export function BanForm(props: { name: string; communityTitle: string; onSubmit:
   return (
     <div class="cm-form" onClick={(e) => e.stopPropagation()}>
       <div class="cm-form-title">{translateWith("Ban {0} from {1}", props.name, props.communityTitle)}</div>
-      <select class="cm-input" value={String(days())} onChange={(e) => setDays(Number(e.currentTarget.value))}>
-        <For each={BAN_DAYS}>{(d) => <option value={String(d.days)}>{d.label}</option>}</For>
-      </select>
+      <SelectControl
+        class="cm-select"
+        value={String(days())}
+        options={BAN_DAYS.map((d) => String(d.days))}
+        labelOf={(v) => BAN_DAYS.find((d) => String(d.days) === v)?.label ?? v}
+        onPick={(v) => setDays(Number(v))}
+      />
       <input class="cm-input" placeholder="Reason, shown to the member" maxLength={500} value={reason()} onInput={(e) => setReason(e.currentTarget.value)} />
       <ErrorBanner text={error()} />
       <div class="cm-form-actions">

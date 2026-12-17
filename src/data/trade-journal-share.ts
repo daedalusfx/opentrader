@@ -9,7 +9,7 @@ import { translatePlural, translateWith } from "../i18n/translator";
 import { tickerCommunityId, GENERAL } from "./community/api";
 import type { ShareSeed } from "./community/share";
 import type { JournalTrade } from "./trade-journal";
-import { durationText, tradeDateText } from "./trade-journal-calc";
+import { durationText, netByCurrency, tradeDateText, tradeDatesText } from "./trade-journal-calc";
 
 /** A shared list keeps this many rows; its summary counts every trade. */
 export const MAX_SHARED_ROWS = 50;
@@ -20,12 +20,13 @@ const qtyFmt = new Intl.NumberFormat("en-US", { maximumFractionDigits: 4 });
 const price = (v: number | undefined) => (v === undefined ? "—" : Math.abs(v) < 1 ? v.toFixed(4) : num.format(v));
 const signedPct = (v: number) => `${v > 0 ? "+" : v < 0 ? MINUS : ""}${(Math.abs(v) * 100).toFixed(2)}%`;
 const plainPct = (v: number) => `${(Math.abs(v) * 100).toFixed(2)}%`;
-const money = (v: number) => `${v > 0 ? "+" : v < 0 ? MINUS : ""}${num.format(Math.abs(v))}`;
+const money = (v: number, currency?: string | null) => `${v > 0 ? "+" : v < 0 ? MINUS : ""}${num.format(Math.abs(v))}${currency ? ` ${currency}` : ""}`;
 const tradesText = (n: number) => translatePlural(n, { one: "{0} trade", other: "{0} trades" });
 const sideText = (t: JournalTrade) => (t.side === "long" ? "Long" : "Short");
 
-/** Dates are read in the chart's zone, a date-only trade in its exchange's (as in the journal). */
-const zoneOf = (t: JournalTrade, timeZone: string) => (t.dateOnly ? t.zone : timeZone);
+/** Dates are read in the chart's zone, a side given as a date in its exchange's (as in the journal). */
+const entryZone = (t: JournalTrade, timeZone: string) => (t.dateOnly || t.entryDateOnly ? t.zone : timeZone);
+const exitZone = (t: JournalTrade, timeZone: string) => (t.dateOnly || t.exitDateOnly ? t.zone : timeZone);
 
 type TableOpts = { timeZone: string; amounts: boolean; symbol: boolean };
 
@@ -38,19 +39,19 @@ export function tradeTable(trades: JournalTrade[], o: TableOpts): string {
   ];
   const rows = trades.map((t) => {
     const c = t.calc;
-    const zone = zoneOf(t, o.timeZone);
+    const dates = tradeDatesText(t, o.timeZone);
     return [
       ...(o.symbol ? [t.symbol] : []),
       sideText(t),
-      tradeDateText(t.entryTime, zone, t.dateOnly),
+      dates.entry,
       price(c?.entryPrice ?? t.entryPrice),
-      tradeDateText(t.exitTime, zone, t.dateOnly),
+      dates.exit,
       price(c?.exitPrice ?? t.exitPrice),
       c ? signedPct(c.pnlPct) : "—",
       c ? plainPct(c.runUpPct) : "—",
       c ? plainPct(c.drawdownPct) : "—",
       durationText(t),
-      ...(o.amounts ? [t.qty === undefined ? "—" : qtyFmt.format(t.qty), c ? money(c.pnl) : "—", t.fees === undefined ? "—" : num.format(t.fees)] : []),
+      ...(o.amounts ? [t.qty === undefined ? "—" : qtyFmt.format(t.qty), c ? money(c.pnl, t.currency) : "—", t.fees === undefined ? "—" : num.format(t.fees)] : []),
     ];
   });
   const line = (cells: string[]) => `| ${cells.join(" | ")} |`;
@@ -72,7 +73,8 @@ export function tradeSummary(trades: JournalTrade[], amounts: boolean): string {
     parts.push(`${((wins / done.length) * 100).toFixed(1)}% winners`);
     parts.push(`profit factor ${losses > 0 ? (gains / losses).toFixed(2) : "—"}`);
     parts.push(`average ${signedPct(moves.reduce((s, m) => s + m, 0) / moves.length)}`);
-    if (amounts) parts.push(`net P&L ${money(done.reduce((s, t) => s + t.calc!.pnl, 0))}`);
+    // One total per currency: amounts in two currencies are not added together.
+    if (amounts) parts.push(`net P&L ${netByCurrency(done).map((n) => money(n.pnl, n.currency)).join(", ")}`);
   }
   return parts.join(" · ");
 }
@@ -89,9 +91,8 @@ function listBody(trades: JournalTrade[], timeZone: string, amounts: boolean): s
 
 /** One trade: a post-mortem in its ticker's community, with the chart (framed on the trade by the caller). */
 export function shareTradeSeed(t: JournalTrade, timeZone: string): Omit<ShareSeed, "at"> {
-  const zone = zoneOf(t, timeZone);
-  const from = tradeDateText(t.entryTime, zone, true);
-  const to = tradeDateText(t.exitTime, zone, true);
+  const from = tradeDateText(t.entryTime, entryZone(t, timeZone), true);
+  const to = tradeDateText(t.exitTime, exitZone(t, timeZone), true);
   return {
     type: "postmortem",
     to: tickerCommunityId(t.symbol) ?? GENERAL,

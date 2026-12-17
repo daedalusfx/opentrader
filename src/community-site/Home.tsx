@@ -7,15 +7,16 @@
  * suggestions.
  */
 import { For, Show, createResource, createSignal } from "solid-js";
-import { api, type HomeView, type Post, type PostType, type Sort } from "../data/community/api";
+import { SUGGESTIONS, api, type HomeView, type Post, type PostType, type Sort } from "../data/community/api";
 import { me, ready } from "../data/community/session";
 import * as kv from "../data/kv";
 import { errorText } from "../community-shared/parts";
 import { go } from "./router";
 import { BacktestStrip, BacktestTags } from "./Backtest";
 import {
-  DirTag, OriginTag, Pills, STATUS_LABEL, Snapshot, TYPE_PLURAL, TYPES, TickerTag, TypeTag, UserLink, age, communityHref, dateTime, daysLeft, fmtR, postState, recordLine, signInPath, tickerName,
+  DirTag, OriginTag, Pills, STATUS_LABEL, Snapshot, TYPE_PLURAL, TYPES, TickerTag, TypeTag, UserLink, age, communityHref, dateTime, daysLeft, fmtR, postHref, postState, recordLine, signInPath, tickerName,
 } from "./ui";
+import { IconSvg } from "../components/Icon";
 
 const SORT_KEY = "ot:community:home-sort";
 const SORTS: { id: Sort; label: string }[] = [
@@ -41,14 +42,14 @@ export function FeedItem(props: { post: Post }) {
           <span>·</span>
           <span>{age(p().created_at)}</span>
         </div>
-        <h4 class="cs-item-title"><a href={`/p/${p().id}`} onClick={go(`/p/${p().id}`)}>{p().title}</a></h4>
+        <h4 class="cs-item-title"><a href={postHref(p())} onClick={go(postHref(p()))}>{p().title}</a></h4>
         {/* A backtest: what it ran on and its headline figures, no text. */}
         <Show when={p().backtest} fallback={<Show when={p().excerpt}><p class="cs-item-ex">{plain(p().excerpt)}</p></Show>}>
           {(b) => <><BacktestTags backtest={b()} /><BacktestStrip backtest={b()} /></>}
         </Show>
         <div class="cs-item-foot">
-          <a class="cs-replies" href={`/p/${p().id}`} onClick={go(`/p/${p().id}`)}>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>
+          <a class="cs-replies" href={postHref(p())} onClick={go(postHref(p()))}>
+            <IconSvg name="ui-chat-15" />
             {p().comment_count} {p().comment_count === 1 ? "reply" : "replies"}
           </a>
           <Show when={state()}><span class="cs-state" style={{ color: state()!.color }}>{state()!.text}</span></Show>
@@ -92,10 +93,12 @@ export function Home() {
     kv.setItem(SORT_KEY, s);
   };
   const since = () => view()?.since ?? 0;
-  const filters = (): { id: PostType | null; label: string; n: number }[] => [
-    { id: null, label: "All", n: view()?.counts.all ?? 0 },
-    ...[...TYPES, "backtest" as const, "announcement" as const].map((t) => ({ id: t, label: TYPE_PLURAL[t], n: view()?.counts[t] ?? 0 })),
+  // Counts, the visit's start and the side lists are drawn once the view is in (no 0s and "nothing yet" first).
+  const filters = (): { id: PostType | null; label: string; n: number | undefined }[] => [
+    { id: null, label: "All", n: view()?.counts.all },
+    ...[...TYPES, "backtest" as const, "announcement" as const].map((t) => ({ id: t, label: TYPE_PLURAL[t], n: view() ? (view()!.counts[t] ?? 0) : undefined })),
   ];
+  const empty = (text: string) => (view() ? <div class="cs-ruled-row cs-fog">{text}</div> : null);
   const r30 = () => view()?.record30;
   return (
     <div class="cs-grid is-home">
@@ -106,7 +109,7 @@ export function Home() {
             when={me()}
             fallback={<p class="cs-note"><a href={signInPath()} onClick={go(signInPath())}>Sign in</a> to see what's new on your tickers.</p>}
           >
-            <For each={view()?.my_tickers ?? []} fallback={<p class="cs-note">No tickers yet. Add them from a ticker's page, or sync your watchlist in the OpenTrader app.</p>}>
+            <For each={view()?.my_tickers ?? []} fallback={view() && <p class="cs-note">No tickers yet. Add them from a ticker's page, or sync your watchlist in the OpenTrader app.</p>}>
               {(t) => (
                 <a class="cs-row-link" href={communityHref(t.id)} onClick={go(communityHref(t.id))}>
                   <span class="cs-strong">{tickerName(t.id)}</span>
@@ -133,10 +136,16 @@ export function Home() {
       <main id="cs-main" class="cs-center">
         <div class="cs-head is-strong">
           <div>
-            <div class="cs-label">{view()?.visitor ? "The past week" : `Since your last visit · ${dateTime(since())}`}</div>
-            <h2>
-              {view()?.counts.all ?? 0} post{(view()?.counts.all ?? 0) === 1 ? "" : "s"}, {view()?.resolved ?? 0} idea{view()?.resolved === 1 ? "" : "s"} resolved
-            </h2>
+            <Show when={view()} fallback={<><div class="cs-label">&nbsp;</div><h2>&nbsp;</h2></>}>
+              {(v) => (
+                <>
+                  <div class="cs-label">{v().visitor ? "The past week" : `Since your last visit · ${dateTime(since())}`}</div>
+                  <h2>
+                    {v().counts.all} post{v().counts.all === 1 ? "" : "s"}, {v().resolved} idea{v().resolved === 1 ? "" : "s"} resolved
+                  </h2>
+                </>
+              )}
+            </Show>
           </div>
           <Pills items={SORTS} value={sort()} onChange={pick} label="Sort" />
         </div>
@@ -156,17 +165,17 @@ export function Home() {
         <section>
           <div class="cs-label">Community record · 30 days</div>
           <div class="cs-stats">
-            <div><div class="cs-stat">{r30()?.resolved ?? 0}</div><div class="cs-stat-l">ideas resolved</div></div>
-            <div><div class="cs-stat">{r30()?.hit_pct == null ? "—" : `${r30()!.hit_pct}%`}</div><div class="cs-stat-l">hit target</div></div>
-            <div><div class="cs-stat">{r30()?.avg_r == null ? "—" : fmtR(r30()!.avg_r)}</div><div class="cs-stat-l">avg result</div></div>
+            <div><div class="cs-stat">{view() ? (r30()?.resolved ?? 0) : "\u00a0"}</div><div class="cs-stat-l">ideas resolved</div></div>
+            <div><div class="cs-stat">{!view() ? "\u00a0" : r30()?.hit_pct == null ? "—" : `${r30()!.hit_pct}%`}</div><div class="cs-stat-l">hit target</div></div>
+            <div><div class="cs-stat">{!view() ? "\u00a0" : r30()?.avg_r == null ? "—" : fmtR(r30()!.avg_r)}</div><div class="cs-stat-l">avg result</div></div>
           </div>
         </section>
         <section>
           <h5>Resolving this week</h5>
           <div class="cs-note">Bar runs from stop (left) to target (right); tick = entry.</div>
-          <For each={view()?.resolving ?? []} fallback={<div class="cs-ruled-row cs-fog">No idea expires this week.</div>}>
+          <For each={view()?.resolving ?? []} fallback={empty("No idea expires this week.")}>
             {(r) => (
-              <a class="cs-resolving" href={`/p/${r.id}`} onClick={go(`/p/${r.id}`)}>
+              <a class="cs-resolving" href={postHref(r)} onClick={go(postHref(r))}>
                 <div class="cs-resolving-top">
                   <span><strong>{r.ticker}</strong> {r.direction === "long" ? "Long" : "Short"} · {r.author ?? "[deleted]"}</span>
                   <span class="cs-fog">{daysLeft(r.expires)}d left</span>
@@ -178,9 +187,9 @@ export function Home() {
         </section>
         <section>
           <h5>Questions without an answer</h5>
-          <For each={view()?.open_questions ?? []} fallback={<div class="cs-ruled-row cs-fog">Every recent question has an answer.</div>}>
+          <For each={view()?.open_questions ?? []} fallback={empty("Every recent question has an answer.")}>
             {(q) => (
-              <a class="cs-ruled-row cs-q" href={`/p/${q.id}`} onClick={go(`/p/${q.id}`)}>
+              <a class="cs-ruled-row cs-q" href={postHref(q)} onClick={go(postHref(q))}>
                 <div class="cs-q-t">{q.title}</div>
                 <div class="cs-q-m">
                   Question · {age(q.created_at)} · {q.comment_count ? `${q.comment_count} repl${q.comment_count === 1 ? "y" : "ies"}, not marked answered` : "0 replies"}
@@ -192,9 +201,9 @@ export function Home() {
         <section>
           <h5>Suggestions</h5>
           <div class="cs-note">What members want next in OpenTrader.</div>
-          <For each={[...(view()?.suggestions?.open ?? []), ...(view()?.suggestions?.shipped ?? [])]} fallback={<div class="cs-ruled-row cs-fog">No suggestion yet.</div>}>
+          <For each={[...(view()?.suggestions?.open ?? []), ...(view()?.suggestions?.shipped ?? [])]} fallback={empty("No suggestion yet.")}>
             {(s) => (
-              <a class="cs-ruled-row cs-q" href={`/p/${s.id}`} onClick={go(`/p/${s.id}`)}>
+              <a class="cs-ruled-row cs-q" href={postHref({ ...s, community: SUGGESTIONS })} onClick={go(postHref({ ...s, community: SUGGESTIONS }))}>
                 <div class="cs-q-t">{s.title}</div>
                 <div class="cs-q-m">{STATUS_LABEL[s.status]} · {s.supporters} supporter{s.supporters === 1 ? "" : "s"}</div>
               </a>

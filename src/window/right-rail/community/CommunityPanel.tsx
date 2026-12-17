@@ -30,10 +30,13 @@ import { shortIntervalLabel } from "../../chart/interval-favorites";
 import { initSession, me, ready, refreshMe, signOut } from "../../../data/community/session";
 import { watchlistStore, listItems, isSectionId } from "../../../data/watchlist-store";
 import { PostView } from "./PostView";
+import { PostEditor } from "./PostEditor";
 import { AboutView, AccountView, NotificationsView } from "./MoreViews";
 import { openPost, startNotifications, unread } from "../../../data/community/notifications";
 import { withPostingCheck } from "../../../data/community/posting-check";
-import { shareRequest, takeShare } from "../../../data/community/share";
+import { postUpdateRequest, shareRequest, takePostUpdate, takeShare } from "../../../data/community/share";
+import { bodyWithScript, tieSharedPost } from "../../../data/community/post-scripts";
+import { loadScript } from "../../../data/oakscript-store";
 import { ModQueue } from "./ModQueue";
 import { LevelsForm, PrivateBadge, PrivateIdeaRow, PrivateIdeaView, createLevels } from "./PrivateIdeas";
 import { createPrivateIdea, privateIdeas, settlePrivateIdeas } from "../../../data/community/private-ideas";
@@ -43,13 +46,16 @@ import { isSpreadSymbol } from "../../../data/spread-symbol";
 import { exchangeOwners, sourceOf } from "../../../data/plugin-exchanges";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Age, Author, AuthorRecord, BotBadge, CONTACT_URL, ErrorBanner, ExternalLink, MarkdownBody, PostState, PostingCheckPrompt, RULES_URL, SignInBox, TypeBadges, errorText } from "../../../community-shared/parts";
-import { translatePlural, translateWith } from "../../../i18n/translator";
+import { translate, translatePlural, translateWith } from "../../../i18n/translator";
+import { SelectControl } from "../../../components/form";
 
 /** "chart" (follows the chart), "following" (my tickers), "all", "private" (my private ideas), or a community id. */
 type Source = string;
 type View =
   | { kind: "list" }
   | { kind: "post"; id: string; openChart?: boolean }
+  /** `body`: the text to start from (the editor's script code put in); `script`: the script tied to the post then. */
+  | { kind: "edit"; post: Post; body?: string; script?: string }
   | { kind: "private"; id: string }
   | { kind: "compose" }
   | { kind: "signin" }
@@ -139,6 +145,34 @@ export function CommunityPanel(props: Props) {
   }));
   // A notification's pop-up asked for its post.
   createEffect(on(openPost, (o) => o && setView({ kind: "post", id: o.id, openChart: o.openChart })));
+  // The script editor's "Update post on Community": the post in the editor, its code block holding the script's code.
+  createEffect(on(postUpdateRequest, (r) => {
+    if (!r) return;
+    takePostUpdate();
+    setError(null);
+    if (!me()) {
+      afterSignIn = { kind: "post", id: r.postId };
+      setView({ kind: "signin" });
+      return;
+    }
+    void api.post(r.postId).then(
+      ({ post }) => {
+        const script = loadScript(r.scriptId);
+        const body = script && post.own && !post.deleted && !post.removed ? bodyWithScript(post, script) : null;
+        // The list shows why (the post view has no room for it).
+        if (body === null) {
+          setView({ kind: "list" });
+          setError(translateWith("This post no longer holds the code of \"{0}\".", script?.name ?? ""));
+          return;
+        }
+        setView({ kind: "edit", post, body, script: r.scriptId });
+      },
+      (e) => {
+        setView({ kind: "list" });
+        setError(errorText(e));
+      },
+    );
+  }));
 
   // A symbol the Community holds no posts on (an imported series, a plugin's...) has no community: only its private ideas.
   const chartCommunity = () => (props.symbol && publicSymbol(props.symbol) ? tickerCommunityId(tickerOf(props.symbol)) : null);
@@ -231,6 +265,19 @@ export function CommunityPanel(props: Props) {
       await api.follow(c.id, !c.followed);
       setInfo({ ...c, followed: !c.followed });
       void refreshMe();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  /** The bell: a notification for each new post in this community. */
+  const toggleBell = async () => {
+    const c = info();
+    if (!c) return;
+    if (!me()) return needSignIn();
+    try {
+      await api.bell(c.id, !c.belled);
+      setInfo({ ...c, belled: !c.belled });
     } catch (e) {
       setError(errorText(e));
     }
@@ -406,11 +453,21 @@ export function CommunityPanel(props: Props) {
           <div class="cm-info">
             <div class="cm-info-row">
               <div class="cm-info-title">{label(info()!.id)}</div>
-              <Show when={info()!.kind === "ticker"}>
-                <button type="button" class={"cm-btn is-small" + (info()!.followed ? "" : " is-primary")} onClick={toggleFollow}>
-                  {info()!.followed ? "In my tickers" : "Add to my tickers"}
-                </button>
-              </Show>
+              <div class="cm-info-actions">
+                <IconButton
+                  aria-pressed={info()!.belled}
+                  aria-label={info()!.belled ? "Stop notifying me of new posts" : "Notify me of new posts"}
+                  title={info()!.belled ? "Stop notifying me of new posts" : "Notify me of new posts"}
+                  onClick={() => void toggleBell()}
+                >
+                  <Icon name={info()!.belled ? "community-bell-on" : "community-bell"} size={18} />
+                </IconButton>
+                <Show when={info()!.kind === "ticker"}>
+                  <button type="button" class={"cm-btn is-small" + (info()!.followed ? "" : " is-primary")} onClick={toggleFollow}>
+                    {info()!.followed ? "In my tickers" : "Add to my tickers"}
+                  </button>
+                </Show>
+              </div>
             </div>
             <Show when={info()!.description}><div class="cm-muted">{info()!.description}</div></Show>
             <div class="cm-muted">
@@ -565,6 +622,8 @@ export function CommunityPanel(props: Props) {
           }),
         );
         if (source() !== "chart" || target() !== chartCommunity()) setSource(target());
+        // Shared from the script editor: the script can update this post later.
+        if (seed?.script) tieSharedPost(seed.script, r.post);
         void reload();
         setView({ kind: "post", id: r.post.id });
       } catch (e) {
@@ -612,9 +671,14 @@ export function CommunityPanel(props: Props) {
             <label class="cm-label">Kind of post</label>
             <SegmentedControl items={types.map((t) => ({ id: t, label: TYPE_LABEL[t] }))} value={type()} onChange={setType} ariaLabel="Kind of post" />
             <label class="cm-label">Ticker</label>
-            <select class="cm-input" value={target()} onChange={(e) => setTarget(e.currentTarget.value)}>
-              <For each={targets()}>{(t) => <option value={t.id}>{t.title}</option>}</For>
-            </select>
+            <SelectControl
+              class="cm-select"
+              value={target()}
+              options={targets().map((t) => t.id)}
+              data
+              labelOf={(v) => (v === GENERAL ? translate("General") : (targets().find((t) => t.id === v)?.title ?? v))}
+              onPick={setTarget}
+            />
           </Show>
           <label class="cm-label">Title</label>
           <input class="cm-input" maxLength={300} placeholder={isIdea() ? "State the setup, not the hype" : ""} value={title()} onInput={(e) => setTitle(e.currentTarget.value)} />
@@ -703,6 +767,23 @@ export function CommunityPanel(props: Props) {
               onOpenCommunity={choose}
               onNeedSignIn={needSignIn}
               onChanged={() => { void reload(); void refetchInfo(); }}
+              onEdit={(post) => setView({ kind: "edit", post })}
+            />
+          )}
+        </Match>
+        <Match when={view().kind === "edit" ? (view() as Extract<View, { kind: "edit" }>) : null}>
+          {(v) => (
+            <PostEditor
+              post={v().post}
+              body={v().body}
+              script={v().script ? loadScript(v().script!)?.name : undefined}
+              onDone={(saved) => {
+                const script = v().script;
+                setView({ kind: "post", id: v().post.id });
+                if (!saved) return;
+                if (script) tieSharedPost(script, saved);
+                void reload();
+              }}
             />
           )}
         </Match>

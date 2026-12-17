@@ -27,7 +27,7 @@ export type SymbolRow = {
   marketType: string;
   /** "NASDAQ", "NYSE", "FX", "BINANCE", … — drives the right-side label. */
   exchange: string;
-  /** Tooltip for the exchange chip, e.g. "NASDAQ — NASDAQ Stock Market". */
+  /** Tooltip for the exchange chip, e.g. "Nasdaq Stock Market (NASDAQ)". */
   exchangeTooltip?: string;
   /** True when the exchange owns the primary listing (icon prepended). */
   primaryExchange?: boolean;
@@ -42,6 +42,8 @@ export type SymbolRow = {
   category: SymbolCategoryId;
   /** Initial-load "recent" list flag — these float to the top with no query. */
   recent?: boolean;
+  /** A closed listing of the ticker: its last session (`YYYY-MM-DD`). The row shows a closed sign and that date. */
+  closed?: string;
 };
 
 /** Category tabs of the dialog. */
@@ -81,7 +83,7 @@ export const SYMBOLS: SymbolRow[] = [
   {
     symbolName: 'NASDAQ:INTC', ticker: 'INTC', description: 'Intel Corporation',
     marketType: 'stock', exchange: 'NASDAQ',
-    exchangeTooltip: 'NASDAQ — NASDAQ Stock Market', primaryExchange: true,
+    exchangeTooltip: 'Nasdaq Stock Market (NASDAQ)', primaryExchange: true,
     category: 'stocks', recent: true,
   },
   {
@@ -92,37 +94,37 @@ export const SYMBOLS: SymbolRow[] = [
   {
     symbolName: 'NASDAQ:AAPL', ticker: 'AAPL', description: 'Apple Inc.',
     marketType: 'stock', exchange: 'NASDAQ',
-    exchangeTooltip: 'NASDAQ — NASDAQ Stock Market', primaryExchange: true,
+    exchangeTooltip: 'Nasdaq Stock Market (NASDAQ)', primaryExchange: true,
     category: 'stocks', recent: true,
   },
   {
     symbolName: 'NASDAQ:NVDA', ticker: 'NVDA', description: 'NVIDIA Corporation',
     marketType: 'stock', exchange: 'NASDAQ',
-    exchangeTooltip: 'NASDAQ — NASDAQ Stock Market', primaryExchange: true,
+    exchangeTooltip: 'Nasdaq Stock Market (NASDAQ)', primaryExchange: true,
     category: 'stocks',
   },
   {
     symbolName: 'NASDAQ:MSFT', ticker: 'MSFT', description: 'Microsoft Corporation',
     marketType: 'stock', exchange: 'NASDAQ',
-    exchangeTooltip: 'NASDAQ — NASDAQ Stock Market', primaryExchange: true,
+    exchangeTooltip: 'Nasdaq Stock Market (NASDAQ)', primaryExchange: true,
     category: 'stocks',
   },
   {
     symbolName: 'NASDAQ:TSLA', ticker: 'TSLA', description: 'Tesla, Inc.',
     marketType: 'stock', exchange: 'NASDAQ',
-    exchangeTooltip: 'NASDAQ — NASDAQ Stock Market', primaryExchange: true,
+    exchangeTooltip: 'Nasdaq Stock Market (NASDAQ)', primaryExchange: true,
     category: 'stocks',
   },
   {
     symbolName: 'NYSE:GME', ticker: 'GME', description: 'GameStop Corp.',
     marketType: 'stock', exchange: 'NYSE',
-    exchangeTooltip: 'NYSE — New York Stock Exchange', primaryExchange: true,
+    exchangeTooltip: 'New York Stock Exchange (NYSE)', primaryExchange: true,
     category: 'stocks',
   },
   {
     symbolName: 'NASDAQ:AMD', ticker: 'AMD', description: 'Advanced Micro Devices, Inc.',
     marketType: 'stock', exchange: 'NASDAQ',
-    exchangeTooltip: 'NASDAQ — NASDAQ Stock Market', primaryExchange: true,
+    exchangeTooltip: 'Nasdaq Stock Market (NASDAQ)', primaryExchange: true,
     category: 'stocks',
   },
 
@@ -130,19 +132,19 @@ export const SYMBOLS: SymbolRow[] = [
   {
     symbolName: 'NASDAQ:QQQ', ticker: 'QQQ', description: 'Invesco QQQ Trust, Series 1',
     marketType: 'fund', exchange: 'NASDAQ',
-    exchangeTooltip: 'NASDAQ — NASDAQ Stock Market', primaryExchange: true,
+    exchangeTooltip: 'Nasdaq Stock Market (NASDAQ)', primaryExchange: true,
     category: 'funds',
   },
   {
     symbolName: 'AMEX:SPY', ticker: 'SPY', description: 'SPDR S&P 500 ETF Trust',
     marketType: 'fund', exchange: 'AMEX',
-    exchangeTooltip: 'AMEX — NYSE American', primaryExchange: true,
+    exchangeTooltip: 'NYSE American (AMEX)', primaryExchange: true,
     category: 'funds',
   },
   {
     symbolName: 'AMEX:IWM', ticker: 'IWM', description: 'iShares Russell 2000 ETF',
     marketType: 'fund', exchange: 'AMEX',
-    exchangeTooltip: 'AMEX — NYSE American', primaryExchange: true,
+    exchangeTooltip: 'NYSE American (AMEX)', primaryExchange: true,
     category: 'funds',
   },
 
@@ -269,7 +271,8 @@ export function liveResultsToRows(
   };
   return mapped
     .map((r, i) => ({ r, i }))
-    .sort((a, b) => matchRank(a.r) - matchRank(b.r) || listingRank(a.r) - listingRank(b.r) || a.i - b.i)
+    // A closed listing after the listed securities of its rank (DRAM the fund, then DRAM of Dataram Corp).
+    .sort((a, b) => matchRank(a.r) - matchRank(b.r) || Number(!!a.r.closed) - Number(!!b.r.closed) || listingRank(a.r) - listingRank(b.r) || a.i - b.i)
     .map(({ r }) => r)
     // A broad prefix (e.g. one letter) can match hundreds of tickers; cap the
     // rendered list after ranking so the dialog shows the best matches, not a

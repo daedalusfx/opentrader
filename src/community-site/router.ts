@@ -3,7 +3,9 @@
  *
  *   /                 home: posts since the last visit   /tickers          the tickers
  *   /t/NVDA           a ticker's page                    /c/general        General
- *   /t/NVDA/about     its moderators and log             /p/<id>           a post
+ *   /t/NVDA/about     its moderators and log             /p/<id>/edit      its author edits a post
+ *   /t/NVDA/comments/<id>/<title_in_words>, /c/general/comments/<id>/<title_in_words>: a post (postPath; /p/<id>
+ *                     and other forms find it too, the page then shows its own address)
  *   /submit?to=&type= new post                           /search?q=        search
  *   /u/<name>         a trader's profile                 /suggestions      feature suggestions
  *   /backtests        strategy backtests (one opens at /p/<id>)
@@ -16,6 +18,7 @@
  * address is "not found".
  */
 import { createSignal } from "solid-js";
+import { postIdOf } from "../community-shared/post-path";
 
 export type Route =
   | { page: "home" }
@@ -25,6 +28,7 @@ export type Route =
   | { page: "announcements" }
   | { page: "about"; community: string }
   | { page: "post"; id: string }
+  | { page: "edit"; id: string }
   | { page: "submit"; to: string | null; type: string | null }
   | { page: "search"; q: string }
   | { page: "user"; name: string }
@@ -42,6 +46,8 @@ export function parseRoute(path: string, search: string): Route {
   const q = new URLSearchParams(search);
   const parts = path.split("/").filter(Boolean).map((p) => decodeURIComponent(p));
   const [a, b, c] = parts;
+  const post = postIdOf(parts);
+  if (post) return { page: "post", id: post };
   if (a === "t" && b) return c === "about" ? { page: "about", community: `t:${b.toUpperCase()}` } : { page: "ticker", ticker: b.toUpperCase() };
   if (a === "c") return c === "about" ? { page: "about", community: "c:general" } : b === "backtests" || b === "announcements" ? { page: b } : { page: "general" };
   switch (a) {
@@ -49,7 +55,7 @@ export function parseRoute(path: string, search: string): Route {
     case "following":
       return { page: "home" };
     case "p":
-      return b ? { page: "post", id: b } : { page: "notfound" };
+      return b && c === "edit" && parts.length === 3 ? { page: "edit", id: b } : { page: "notfound" };
     case "u":
       return b ? { page: "user", name: b } : { page: "notfound" };
     case "submit":

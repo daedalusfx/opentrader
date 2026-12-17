@@ -12,8 +12,20 @@ import type { ObjectsMode, SyncMode } from "./DrawingToolbar";
 
 const [armedTool, setArmedTool] = createSignal<string | null>(null);
 // Chart interaction mode set by the Cursor group (cross / dot / arrow /
-// eraser / demonstration). Shared with the chart host + overlay.
-const [cursorMode, setCursorMode] = createSignal<CursorMode>("cross");
+// eraser / demonstration). Shared with the chart host + overlay. The last
+// pointer (cross, dot or arrow) is a saved preference the app starts with;
+// the eraser and the demonstration pointer are not kept (reference rule).
+const SAVED_CURSORS: readonly CursorMode[] = ["cross", "dot", "arrow"];
+const [cursorMode, setCursorModeRaw] = createSignal<CursorMode>(
+  ((): CursorMode => {
+    const v = kv.getItem("ot:cursor-mode") as CursorMode | null;
+    return v && SAVED_CURSORS.includes(v) ? v : "cross";
+  })(),
+);
+const setCursorMode = (m: CursorMode): void => {
+  setCursorModeRaw(m);
+  if (SAVED_CURSORS.includes(m)) kv.setItem("ot:cursor-mode", m);
+};
 // Glyph staged by the FontIconPicker, consumed when a `font-icon` is placed.
 const [armedGlyph, setArmedGlyph] = createSignal<string>("");
 export { armedTool, setArmedTool, cursorMode, setCursorMode, armedGlyph, setArmedGlyph };
@@ -39,11 +51,16 @@ kv.onExternalChange("ot:drawing-sync", () => {
 });
 
 // ── Magnet + stay in drawing mode ────────────────────────────────────────
-// Bottom-rail toggles for the drawing toolbar.
-const [magnetOn, setMagnetOn] = createSignal(false);
-export { magnetOn, setMagnetOn };
+// Bottom-rail toggles for the drawing toolbar. Both are saved preferences, like
+// the magnet's sub-options (the reference keeps them in its drawing defaults).
+const [magnetOn, setMagnetOnRaw] = createSignal(kv.getItem("ot:magnet-on") === "true");
+export { magnetOn };
+export const setMagnetOn = (v: boolean): void => {
+  setMagnetOnRaw(v);
+  kv.setItem("ot:magnet-on", String(v));
+};
+kv.onExternalChange("ot:magnet-on", () => setMagnetOnRaw(kv.getItem("ot:magnet-on") === "true"));
 // Magnet strength + "snap to indicator" — the split-control sub-options.
-// Persisted (desktop preference) unlike the session-only on/off toggle.
 const [magnetMode, setMagnetModeRaw] = createSignal<"weak" | "strong">(
   kv.getItem("ot:magnet-mode") === "strong" ? "strong" : "weak",
 );
@@ -65,8 +82,13 @@ kv.onExternalChange("ot:magnet-mode", () =>
   setMagnetModeRaw(kv.getItem("ot:magnet-mode") === "strong" ? "strong" : "weak"));
 kv.onExternalChange("ot:magnet-snap-indicators", () =>
   setMagnetSnapsRaw(kv.getItem("ot:magnet-snap-indicators") === "true"));
-const [stayMode, setStayMode] = createSignal(false);
-export { stayMode, setStayMode };
+const [stayMode, setStayModeRaw] = createSignal(kv.getItem("ot:stay-in-drawing-mode") === "true");
+export { stayMode };
+export const setStayMode = (v: boolean): void => {
+  setStayModeRaw(v);
+  kv.setItem("ot:stay-in-drawing-mode", String(v));
+};
+kv.onExternalChange("ot:stay-in-drawing-mode", () => setStayModeRaw(kv.getItem("ot:stay-in-drawing-mode") === "true"));
 
 // ── Hide / Lock ──────────────────────────────────────────────────────────
 // Lock-all / Hide-all are PERSISTENT toggle modes: they stay on even with

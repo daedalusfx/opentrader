@@ -7,13 +7,15 @@
  * its status, its GitHub issue and the administrators' tools.
  */
 import { For, Show, createEffect, createResource, createSignal, on, onCleanup } from "solid-js";
-import { api, type Post, type SuggestionFilter, type SuggestionsView } from "../data/community/api";
+import { SUGGESTIONS, api, type Post, type SuggestionFilter, type SuggestionsView } from "../data/community/api";
+import { BellButton } from "./Bell";
 import { withPostingCheck } from "../data/community/posting-check";
 import { me, ready } from "../data/community/session";
 import { ErrorBanner, PostingCheckPrompt, errorText } from "../community-shared/parts";
 import { plain } from "./Home";
 import { go, navigate } from "./router";
-import { Pills, STATUS_LABEL, StatusTag, UserLink, age, signInPath } from "./ui";
+import { Pills, STATUS_LABEL, StatusTag, UserLink, age, postHref, signInPath } from "./ui";
+import { IconSvg } from "../components/Icon";
 
 const FILTERS: { id: SuggestionFilter; label: string }[] = [
   { id: "open", label: "Open" },
@@ -47,7 +49,7 @@ export function SupportButton(props: { count: number; on: boolean; disabled?: bo
       title={props.on ? "You support this. Click to withdraw." : "I need this too"}
       onClick={() => props.onToggle()}
     >
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6" /></svg>
+      <IconSvg name="ui-caret-up-16-b" />
       <strong>{props.count}</strong>
       <span class="cs-support-l">{props.on ? "Supported" : "Support"}</span>
     </button>
@@ -69,10 +71,10 @@ function SuggestionItem(props: { post: Post; supported: boolean; onToggle: () =>
           <span>·</span>
           <span>{age(p().created_at)}</span>
         </div>
-        <h4 class="cs-item-title"><a href={`/p/${p().id}`} onClick={go(`/p/${p().id}`)}>{p().title}</a></h4>
+        <h4 class="cs-item-title"><a href={postHref(p())} onClick={go(postHref(p()))}>{p().title}</a></h4>
         <Show when={p().excerpt}><p class="cs-item-ex">{plain(p().excerpt)}</p></Show>
         <div class="cs-item-foot">
-          <a class="cs-replies" href={`/p/${p().id}`} onClick={go(`/p/${p().id}`)}>
+          <a class="cs-replies" href={postHref(p())} onClick={go(postHref(p()))}>
             {p().comment_count} {p().comment_count === 1 ? "reply" : "replies"}
           </a>
           <Show when={s().note}><span class="cs-fog">{s().note}</span></Show>
@@ -152,7 +154,7 @@ export function SuggestionsPage() {
     try {
       const { post } = await api.importIssue(n);
       setIssue("");
-      navigate(`/p/${post.id}`);
+      navigate(postHref(post));
     } catch (err) {
       setError(errorText(err));
     }
@@ -167,7 +169,7 @@ export function SuggestionsPage() {
             {(f) => (
               <button type="button" class={"cs-filter" + (filter() === f.id ? " is-on" : "")} aria-pressed={filter() === f.id} onClick={() => setFilter(f.id)}>
                 <span>{f.label}</span>
-                <span>{view()?.counts[f.id] ?? 0}</span>
+                <span>{view() ? (view()!.counts[f.id] ?? 0) : ""}</span>
               </button>
             )}
           </For>
@@ -196,7 +198,10 @@ export function SuggestionsPage() {
             <div class="cs-label">Make OpenTrader better</div>
             <h2>Suggestions</h2>
           </div>
-          <a class="cs-btn is-primary" href="/suggestions/new" onClick={go("/suggestions/new")}>Suggest a feature</a>
+          <div class="cs-row">
+            <BellButton community={SUGGESTIONS} onError={setError} />
+            <a class="cs-btn is-primary" href="/suggestions/new" onClick={go("/suggestions/new")}>Suggest a feature</a>
+          </div>
         </div>
         <div class="cs-sg-tools">
           <input class="cs-input" type="search" placeholder="Search suggestions" aria-label="Search suggestions" value={q()} onInput={(e) => onSearch(e.currentTarget.value)} />
@@ -256,7 +261,7 @@ export function SuggestCompose() {
     setError(null);
     try {
       const { post } = await withPostingCheck(() => api.suggest(title().trim(), body().trim()));
-      navigate(`/p/${post.id}`, { replace: true });
+      navigate(postHref(post), { replace: true });
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -280,7 +285,7 @@ export function SuggestCompose() {
               {(p) => (
                 <div class="cs-sg-similar-row">
                   <SupportButton count={p.useful_count} on={supported().includes(p.id)} disabled={p.suggestion?.status === "shipped"} onToggle={() => void toggle(p)} />
-                  <a href={`/p/${p.id}`} onClick={go(`/p/${p.id}`)}>{p.title}</a>
+                  <a href={postHref(p)} onClick={go(postHref(p))}>{p.title}</a>
                   <Show when={p.suggestion}><StatusTag status={p.suggestion!.status} /></Show>
                 </div>
               )}

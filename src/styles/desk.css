@@ -12,9 +12,9 @@
   font-size: 12px;
   --desk-up: var(--ot-chart-up, #089981);
   --desk-down: var(--ot-chart-down, #f23645);
-  --desk-line: var(--color-border-primary-neutral-light);
-  --desk-window-bg: var(--color-bg-primary);
-  --desk-title-bg: var(--color-container-fill-primary-neutral-extra-light);
+  --desk-line: var(--ot-line-rule);
+  --desk-window-bg: var(--ot-surface-raised);
+  --desk-title-bg: var(--ot-surface-hover);
 }
 
 /* ── The bar ─────────────────────────────────────────────────────────────── */
@@ -26,12 +26,12 @@
   flex: none;
   padding-inline: 12px;
   border-bottom: 1px solid var(--desk-line);
-  background: var(--color-bg-primary);
+  background: var(--ot-surface-raised);
   white-space: nowrap;
   overflow: hidden;
 }
 .desk-toolbar-label {
-  color: var(--color-text-secondary);
+  color: var(--ot-text-muted);
   margin-inline-end: 4px;
 }
 .desk-toolbar-button {
@@ -43,15 +43,15 @@
   border: 0;
   border-radius: 6px;
   background: none;
-  color: var(--color-content-primary-neutral-bold);
+  color: var(--ot-text);
   font: inherit;
   cursor: pointer;
 }
 .desk-toolbar-button:hover:not(:disabled) {
-  background: var(--color-bg-primary-hover);
+  background: var(--ot-surface-hover);
 }
 .desk-toolbar-button:disabled {
-  color: var(--color-text-disabled);
+  color: var(--ot-text-off);
   cursor: default;
 }
 .desk-toolbar-gap {
@@ -63,11 +63,53 @@
 .desk-toolbar-spacer {
   flex: 1 1 0;
 }
+/* The desk's colour: a swatch (a ring when none) and the colour's symbol. */
+.desk-toolbar-swatch {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border: 1px solid var(--ot-text-off);
+  border-radius: 50%;
+}
+.desk-toolbar-swatch.is-linked {
+  border-color: transparent;
+}
+.desk-toolbar-symbol {
+  font-weight: 600;
+}
+/* The colours, side by side: the desk's own is framed; a colour shown on the desk carries its ticker. */
+.desk-toolbar-colors {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.desk-toolbar-color {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  min-width: 26px;
+  justify-content: center;
+  padding-inline: 5px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--ot-text);
+  font: inherit;
+  cursor: pointer;
+}
+.desk-toolbar-color:hover {
+  background: var(--ot-surface-hover);
+}
+.desk-toolbar-color.is-current {
+  border-color: var(--ot-text-muted);
+  background: var(--ot-surface-hover);
+}
 .desk-tier {
   padding: 3px 8px;
   border-radius: 10px;
-  color: var(--color-content-primary-warning);
-  background: var(--color-container-fill-primary-neutral-extra-light);
+  color: var(--ot-warn);
+  background: var(--ot-surface-hover);
 }
 .desk-tier.is-live {
   color: var(--desk-up);
@@ -80,9 +122,9 @@
   min-height: 0;
   overflow: auto;
   /* The grid windows snap to (DESK_GRID, 8 px), a stronger line every 8 cells; it scrolls with the windows. */
-  --desk-grid-minor: color-mix(in srgb, var(--color-content-primary-neutral) 5%, transparent);
-  --desk-grid-major: color-mix(in srgb, var(--color-content-primary-neutral) 11%, transparent);
-  background-color: var(--color-body-bg);
+  --desk-grid-minor: color-mix(in srgb, var(--ot-text-muted) 5%, transparent);
+  --desk-grid-major: color-mix(in srgb, var(--ot-text-muted) 11%, transparent);
+  background-color: var(--ot-surface-page);
   background-image:
     linear-gradient(to right, var(--desk-grid-major) 1px, transparent 1px),
     linear-gradient(to bottom, var(--desk-grid-major) 1px, transparent 1px),
@@ -105,7 +147,7 @@
   justify-content: center;
   height: 100%;
   padding: 12px;
-  color: var(--color-text-secondary);
+  color: var(--ot-text-muted);
   text-align: center;
 }
 .desk-empty-desk {
@@ -130,7 +172,23 @@
   direction: rtl;
 }
 .desk-window.is-active {
-  border-color: var(--color-content-primary-accent, #2962ff);
+  border-color: var(--ot-accent);
+}
+/* Selected with others: they move together. */
+.desk-window.is-selected {
+  border-color: var(--ot-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ot-accent) 45%, transparent), 0 1px 3px var(--ot-shadow-40, rgba(0, 0, 0, 0.25));
+}
+.desk-window.is-selected .desk-window-title {
+  background: color-mix(in srgb, var(--ot-accent) 14%, var(--desk-title-bg));
+}
+/* The rectangle drawn on the desk to select the windows it touches. */
+.desk-marquee {
+  position: absolute;
+  z-index: 10000;
+  border: 1px solid var(--ot-accent);
+  background: color-mix(in srgb, var(--ot-accent) 12%, transparent);
+  pointer-events: none;
 }
 .desk-window-title {
   display: flex;
@@ -154,7 +212,7 @@
   height: 12px;
   flex: none;
   padding: 0;
-  border: 1px solid var(--color-content-primary-neutral-light);
+  border: 1px solid var(--ot-text-off);
   border-radius: 50%;
   background: none;
   cursor: pointer;
@@ -168,22 +226,22 @@
   border: 0;
   border-radius: 4px;
   background: none;
-  color: var(--color-content-primary-neutral-bold);
+  color: var(--ot-text);
   font: inherit;
   font-weight: 600;
   font-size: 13px;
   cursor: pointer;
 }
 .desk-symbol:hover {
-  background: var(--color-bg-primary-hover);
+  background: var(--ot-surface-hover);
 }
 .desk-window-name {
   font-weight: 600;
-  color: var(--color-content-primary-neutral-bold);
+  color: var(--ot-text);
   padding-inline: 4px;
 }
 .desk-window-kind {
-  color: var(--color-text-secondary);
+  color: var(--ot-text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
@@ -208,26 +266,28 @@
   border: 0;
   border-radius: 4px;
   background: none;
-  color: var(--color-content-primary-neutral);
+  color: var(--ot-text-muted);
   cursor: pointer;
 }
 .desk-title-button:hover {
-  background: var(--color-bg-primary-hover);
-  color: var(--color-content-primary-neutral-bold);
+  background: var(--ot-surface-hover);
+  color: var(--ot-text);
 }
 /* A quote list's source: its own symbols or a watchlist. */
-.desk-list-source {
+.cp3-select.desk-list-source {
   max-width: 160px;
   height: 22px;
   margin-inline-end: 2px;
-  padding-inline: 4px;
-  border: 1px solid var(--color-border-primary-neutral-light, transparent);
+  padding-inline: 4px 0;
+  border: 1px solid var(--ot-line-rule, transparent);
   border-radius: 4px;
-  background: var(--color-bg-primary);
-  color: var(--color-content-primary-neutral);
-  font: inherit;
+  background: var(--ot-surface-raised);
+  color: var(--ot-text-muted);
   font-size: 12px;
-  cursor: pointer;
+}
+.desk-list-source .cp3-select-caret {
+  width: 16px;
+  height: 20px;
 }
 .desk-window-body {
   position: relative;
@@ -267,7 +327,7 @@
 }
 .desk-link-menu-title {
   margin-bottom: 8px;
-  color: var(--color-text-secondary);
+  color: var(--ot-text-muted);
   white-space: normal;
 }
 .desk-link-colors {
@@ -284,7 +344,7 @@
   cursor: pointer;
 }
 .desk-link-color.is-current {
-  border-color: var(--color-content-primary-neutral-bold);
+  border-color: var(--ot-text);
 }
 .desk-link-none {
   margin-top: 8px;
@@ -293,17 +353,17 @@
   border: 0;
   border-radius: 6px;
   background: none;
-  color: var(--color-content-primary-neutral-bold);
+  color: var(--ot-text);
   font: inherit;
   text-align: start;
   padding-inline: 6px;
   cursor: pointer;
 }
 .desk-link-none:hover:not(:disabled) {
-  background: var(--color-bg-primary-hover);
+  background: var(--ot-surface-hover);
 }
 .desk-link-none:disabled {
-  color: var(--color-text-disabled);
+  color: var(--ot-text-off);
   cursor: default;
 }
 
@@ -340,7 +400,7 @@
 .desk-quote-price {
   font-size: 24px;
   font-weight: 600;
-  color: var(--color-content-primary-neutral-bold);
+  color: var(--ot-text);
   border-radius: 4px;
   padding-inline: 2px;
 }
@@ -364,24 +424,24 @@
 .desk-quote-side.is-bid { background: color-mix(in srgb, var(--desk-up) 12%, transparent); }
 .desk-quote-side.is-ask { background: color-mix(in srgb, var(--desk-down) 12%, transparent); }
 .desk-quote-label {
-  color: var(--color-text-secondary);
+  color: var(--ot-text-muted);
   font-size: 11px;
 }
 .desk-quote-side-price {
   font-size: 15px;
   font-weight: 600;
   text-align: end;
-  color: var(--color-content-primary-neutral-bold);
+  color: var(--ot-text);
 }
 /* The exchange holding the side, under its label; the size at the end of the same row. */
 .desk-quote-side-exchange {
-  color: var(--color-text-secondary);
+  color: var(--ot-text-muted);
   font-size: 11px;
   letter-spacing: 0.02em;
 }
 .desk-quote-side-size {
   text-align: end;
-  color: var(--color-content-primary-neutral);
+  color: var(--ot-text-muted);
 }
 .desk-quote-facts {
   display: grid;
@@ -397,11 +457,11 @@
   white-space: nowrap;
 }
 .desk-quote-facts dt {
-  color: var(--color-text-secondary);
+  color: var(--ot-text-muted);
 }
 .desk-quote-facts dd {
   margin: 0;
-  color: var(--color-content-primary-neutral-bold);
+  color: var(--ot-text);
 }
 
 /* ── Time and sales ──────────────────────────────────────────────────────── */
@@ -421,7 +481,7 @@
   height: 22px;
   flex: none;
   align-items: center;
-  color: var(--color-text-secondary);
+  color: var(--ot-text-muted);
   border-bottom: 1px solid var(--desk-line);
   font-size: 11px;
 }
@@ -437,7 +497,68 @@
 .desk-tape-row {
   height: 18px;
   align-items: center;
-  color: var(--color-content-primary-neutral);
+  color: var(--ot-text-muted);
+}
+
+/* ── Positions, orders, trades: the account manager's tables, made compact ── */
+.desk-account {
+  height: 100%;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.desk-account .trd-table {
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.desk-account .trd-table th {
+  height: 24px;
+  padding: 0 6px;
+  background: var(--desk-window-bg);
+  font-size: 11px;
+}
+.desk-account .trd-table th.trd-actions-col {
+  padding-inline: 2px 4px;
+}
+.desk-account .trd-table td {
+  height: 26px;
+  padding: 0 6px;
+}
+.desk-account .trd-table td.is-fixed {
+  background: var(--desk-window-bg);
+}
+.desk-account .trd-table tbody tr:hover td {
+  background: var(--ot-surface-hover);
+}
+.desk-account .trd-row-actions {
+  gap: 2px;
+  padding: 0;
+}
+.desk-account .trd-symbol-pill {
+  min-width: 0;
+  padding: 0 6px;
+  font-size: 11px;
+}
+.desk-account .trd-row-btn {
+  width: 20px;
+  height: 20px;
+}
+.desk-account .trd-empty {
+  width: auto;
+  padding: 12px;
+}
+.desk-account .trd-empty-title {
+  font-size: 13px;
+  line-height: 18px;
+}
+.desk-account .trd-empty-text {
+  font-size: 12px;
+  line-height: 16px;
+}
+.desk-account-pnl {
+  margin-inline-end: 4px;
+  font-size: 12px;
+  font-weight: 600;
 }
 
 /* ── Quote list ──────────────────────────────────────────────────────────── */
@@ -458,7 +579,7 @@
   padding-inline: 6px;
   background: var(--desk-window-bg);
   border-bottom: 1px solid var(--desk-line);
-  color: var(--color-text-secondary);
+  color: var(--ot-text-muted);
   font-size: 11px;
   font-weight: 400;
   text-align: end;
@@ -466,7 +587,7 @@
   user-select: none;
 }
 .desk-list-table th.is-sorted {
-  color: var(--color-content-primary-neutral-bold);
+  color: var(--ot-text);
 }
 .desk-list-sort {
   margin-inline-start: 3px;
@@ -476,11 +597,11 @@
   height: 22px;
   padding-inline: 6px;
   text-align: end;
-  color: var(--color-content-primary-neutral-bold);
+  color: var(--ot-text);
 }
 .desk-list-table td.desk-list-exchange {
   font-weight: 400;
-  color: var(--color-text-secondary);
+  color: var(--ot-text-muted);
   font-size: 11px;
 }
 .desk-list-table .is-text {
@@ -491,10 +612,45 @@
   cursor: pointer;
 }
 .desk-list-table tbody tr:hover {
-  background: var(--color-bg-primary-hover);
+  background: var(--ot-surface-hover);
 }
 .desk-list-table tbody tr.is-current {
-  background: var(--color-container-fill-primary-neutral-extra-light);
+  background: var(--ot-surface-hover);
+}
+/* A row dragged to another place, and the line where it lands. */
+.desk-list-table tbody tr.is-dragged {
+  opacity: 0.4;
+}
+.desk-list-table tbody tr.is-drop-before td {
+  box-shadow: inset 0 2px var(--ot-accent);
+}
+.desk-list-table tbody tr.is-drop-after td {
+  box-shadow: inset 0 -2px var(--ot-accent);
+}
+/* A watchlist section's title row: it folds the section. */
+.desk-list-table tbody tr.desk-list-section td {
+  height: 24px;
+  text-align: start;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--ot-text-muted);
+  background: color-mix(in srgb, var(--ot-surface-hover) 50%, transparent);
+}
+.desk-list-section-caret {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-inline-end: 4px;
+  vertical-align: -2px;
+  transition: transform 0.12s;
+}
+.desk-list-section.is-folded .desk-list-section-caret {
+  transform: rotate(-90deg);
+}
+:root[dir="rtl"] .desk-list-section.is-folded .desk-list-section-caret {
+  transform: rotate(90deg);
 }
 .desk-list-table td.is-bid { color: var(--desk-up); }
 .desk-list-table td.is-ask { color: var(--desk-down); }
@@ -511,7 +667,7 @@
   border: 0;
   border-radius: 4px;
   background: none;
-  color: var(--color-content-primary-neutral);
+  color: var(--ot-text-muted);
   cursor: pointer;
 }
 .desk-list-table tbody tr:hover .desk-list-remove button {
@@ -529,13 +685,61 @@
   flex-direction: column;
   background: var(--ot-chart-bg);
 }
+/* A chart window's toolbar, in its title bar after the symbol: one bar. */
+.desk-window-title.has-toolbar {
+  height: 34px;
+}
+.desk-window-title.has-toolbar .desk-window-kind {
+  display: none;
+}
+/* The picked interval on the title bar's grey: a light pill, as the session's. */
+.desk-window-title.has-toolbar .ot-toolbar-button.header-toolbar-btn.active::before,
+.desk-window-title.has-toolbar .ot-toolbar-button.header-toolbar-btn.active:hover:not(.is-disabled)::before {
+  background-color: var(--ot-chart-bg);
+  box-shadow: 0 0 0 1px var(--desk-line);
+}
 .desk-chart-toolbar {
-  flex: none;
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
   min-width: 0;
-  border-bottom: 1px solid var(--desk-line);
+  height: 100%;
 }
 .desk-chart-toolbar .header-toolbar {
-  height: 34px;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  background: none;
+}
+/* RTH / ETH of the chart in focus. */
+.desk-session {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  margin-inline: 4px 6px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--ot-surface-hover);
+}
+.desk-session-button {
+  height: 22px;
+  padding-inline: 6px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--ot-text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.desk-session-button:hover {
+  color: var(--ot-text);
+}
+.desk-session-button.is-current {
+  background: var(--ot-chart-bg);
+  color: var(--ot-text);
+  box-shadow: 0 0 0 1px var(--desk-line);
 }
 .desk-chart-body {
   display: flex;

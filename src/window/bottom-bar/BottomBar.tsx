@@ -23,6 +23,7 @@ import type { TimezoneEntry } from "../../data/timezones";
 import { isAdjusted, isIntradayInterval, onAdjustedChangedOutside, setAdjusted as storeAdjusted } from "../../data/datafeed";
 import { emitAppEvent, onAppEvent } from "../../data/app-events";
 import { serverNow } from "../../data/server-clock";
+import { IconSvg } from "../../components/Icon";
 
 export type DateRangeId = "1D" | "5D" | "1M" | "3M" | "6M" | "YTD" | "1Y" | "5Y" | "All";
 
@@ -33,39 +34,29 @@ export const DATE_RANGES: {
   /** Interval id this tab sets. */
   interval: string;
 }[] = [
-  { id: "1D",  label: "1D",  tooltip: "1 day in 1 minute intervals",     interval: "1"   },
-  { id: "5D",  label: "5D",  tooltip: "5 days in 5 minutes intervals",   interval: "5"   },
-  { id: "1M",  label: "1M",  tooltip: "1 month in 30 minutes intervals", interval: "30"  },
-  { id: "3M",  label: "3M",  tooltip: "3 months in 1 hour intervals",    interval: "60"  },
-  { id: "6M",  label: "6M",  tooltip: "6 months in 2 hours intervals",   interval: "120" },
-  { id: "YTD", label: "YTD", tooltip: "Year to day in 1 day intervals",  interval: "1D"  },
-  { id: "1Y",  label: "1Y",  tooltip: "1 year in 1 day intervals",       interval: "1D"  },
-  { id: "5Y",  label: "5Y",  tooltip: "5 years in 1 week intervals",     interval: "1W"  },
-  { id: "All", label: "All", tooltip: "All data in 1 month intervals",   interval: "1M"  },
+  { id: "1D",  label: "1D",  tooltip: "1 day of 1-minute bars",     interval: "1"   },
+  { id: "5D",  label: "5D",  tooltip: "5 days of 5-minute bars",   interval: "5"   },
+  { id: "1M",  label: "1M",  tooltip: "1 month of 30-minute bars", interval: "30"  },
+  { id: "3M",  label: "3M",  tooltip: "3 months of 1-hour bars",    interval: "60"  },
+  { id: "6M",  label: "6M",  tooltip: "6 months of 2-hour bars",   interval: "120" },
+  { id: "YTD", label: "YTD", tooltip: "Year to date, daily bars",  interval: "1D"  },
+  { id: "1Y",  label: "1Y",  tooltip: "1 year of daily bars",       interval: "1D"  },
+  { id: "5Y",  label: "5Y",  tooltip: "5 years of weekly bars",     interval: "1W"  },
+  { id: "All", label: "All", tooltip: "All data, monthly bars",   interval: "1M"  },
 ];
 
 const GoToIcon = () => (
-  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28" width="28" height="28">
-    <path
-      fill="currentColor"
-      fill-rule="evenodd"
-      d="M11 4h-1v2H7.5A2.5 2.5 0 0 0 5 8.5V13h1v-2h16v8.5c0 .83-.67 1.5-1.5 1.5H14v1h6.5a2.5 2.5 0 0 0 2.5-2.5v-11A2.5 2.5 0 0 0 20.5 6H18V4h-1v2h-6V4Zm6 4V7h-6v1h-1V7H7.5C6.67 7 6 7.67 6 8.5V10h16V8.5c0-.83-.67-1.5-1.5-1.5H18v1h-1Zm-5.15 10.15-3.5-3.5-.7.7L10.29 18H4v1h6.3l-2.65 2.65.7.7 3.5-3.5.36-.35-.36-.35Z"
-    />
-  </svg>
+  <IconSvg name="ui-goto-date-28" />
 );
 
 // Expand glyph: corner brackets opening outward (shown while not maximized).
 const MaximizeIcon = () => (
-  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18">
-    <path fill="currentColor" d="M11 2v5h5v1h-6V2h1ZM7 16v-5H2v-1h6v6H7Z" />
-  </svg>
+  <IconSvg name="ui-maximize-18" />
 );
 
 // Collapse glyph: corner brackets pointing inward (shown while maximized).
 const RestoreIcon = () => (
-  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18">
-    <path fill="currentColor" d="M10 2h6v6h-1V3h-5V2ZM8 16h-6v-6h1v5h5v1Z" />
-  </svg>
+  <IconSvg name="ui-restore-18" />
 );
 
 function formatClock(now: Date, timeZone?: string): string {
