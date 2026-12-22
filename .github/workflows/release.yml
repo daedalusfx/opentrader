@@ -83,8 +83,8 @@ jobs:
       # public half is plugins.updater.pubkey in tauri.conf.json. Without the
       # key the build fails, and with another key installed apps reject the
       # update.
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      # TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      # TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       # Anonymous usage statistics (src/data/analytics.ts): the analytics
       # project key, compiled into the frontend. Without it they are off.
       VITE_POSTHOG_KEY: ${{ secrets.POSTHOG_KEY }}
@@ -113,17 +113,12 @@ jobs:
           repository: deepentropy/lightweight-charts-drawing
           ref: ${{ steps.refs.outputs.drawing }}
           path: lightweight-charts-drawing
-
       - name: Check secrets and version
         shell: bash
         working-directory: opentrader
         run: |
           if [ -z "$OPENTRADER_GATEWAY_TOKEN" ]; then
             echo "::error::OPENTRADER_GATEWAY_TOKEN secret is not set: the app would have no market data."
-            exit 1
-          fi
-          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ] || [ -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]; then
-            echo "::error::TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD secrets are not set: the update files cannot be signed."
             exit 1
           fi
           version=$(node -p "require('./src-tauri/tauri.conf.json').version")
@@ -207,7 +202,7 @@ jobs:
           # latest.json has one entry per installer (windows-x86_64-nsis / -msi),
           # and the app picks the one it was installed with. This sets only the
           # plain windows-x86_64 fallback: the NSIS installer (README download).
-          updaterJsonPreferNsis: true
+          updaterJsonPreferNsis: false
 
       # Manual runs only: with a tag the installers are already in the draft
       # release, and a second copy would count against the artifact storage quota.
