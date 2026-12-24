@@ -1,7 +1,0 @@
-allowBuilds:
-  esbuild: true
-permissions:
-  lightweight-charts-indicators:
-    skills: true
-  oakscriptjs:
-    skills: true
